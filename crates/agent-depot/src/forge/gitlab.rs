@@ -1,0 +1,348 @@
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use subtle::ConstantTimeEq;
+
+use crate::domain::RepoId;
+use crate::error::{DepotError, Result};
+use crate::forge::{Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, header_value};
+
+/// Configuration for a GitLab forge integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitLabConfig {
+    /// Logical forge name used in [`RepoId::forge`].
+    pub name: String,
+    /// Base GitLab API URL (for example `https://gitlab.com/api/v4`).
+    pub api_url: String,
+    /// Optional environment variable holding a private or project access token.
+    pub token_env: Option<String>,
+    /// Optional environment variable holding the `X-Gitlab-Token` webhook secret.
+    pub webhook_secret_env: Option<String>,
+}
+
+impl Default for GitLabConfig {
+    fn default() -> Self {
+        Self {
+            name: "gitlab".to_string(),
+            api_url: "https://gitlab.com/api/v4".to_string(),
+            token_env: None,
+            webhook_secret_env: None,
+        }
+    }
+}
+
+/// GitLab forge adapter implementing `X-Gitlab-Token` verification, event parsing, and metadata lookup.
+#[derive(Debug, Clone)]
+pub struct GitLabForge {
+    config: GitLabConfig,
+    http: reqwest::Client,
+}
+
+impl GitLabForge {
+    /// Create a new [`GitLabForge`] from configuration.
+    pub fn new(config: GitLabConfig) -> Self {
+        Self {
+            config,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Borrow the underlying [`GitLabConfig`].
+    pub fn config(&self) -> &GitLabConfig {
+        &self.config
+    }
+
+    fn extract_repo(&self, payload: &Value) -> Result<Option<RepoId>> {
+        let path_with_namespace = payload
+            .get("project")
+            .and_then(|p| p.get("path_with_namespace"))
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("path_with_namespace").and_then(Value::as_str));
+
+        if let Some(full_path) = path_with_namespace
+            && let Some((owner, name)) = full_path.rsplit_once('/')
+        {
+            return RepoId::new(&self.config.name, owner, name).map(Some);
+        }
+
+        let owner = payload
+            .get("project")
+            .and_then(|p| p.get("namespace"))
+            .and_then(Value::as_str);
+        let name = payload
+            .get("project")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str);
+
+        match (owner, name) {
+            (Some(owner), Some(name)) => RepoId::new(&self.config.name, owner, name).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[async_trait]
+impl Forge for GitLabForge {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn verify_webhook(
+        &self,
+        headers: &BTreeMap<String, String>,
+        _body: &[u8],
+        secret: &str,
+    ) -> Result<()> {
+        if secret.is_empty() {
+            return Err(DepotError::Forge(
+                "gitlab webhook secret is not configured".to_string(),
+            ));
+        }
+
+        let token = header_value(headers, "x-gitlab-token")
+            .ok_or_else(|| DepotError::Forge("missing X-Gitlab-Token header".to_string()))?;
+
+        let provided = token.as_bytes();
+        let expected = secret.as_bytes();
+
+        if provided.len() != expected.len() || provided.ct_eq(expected).unwrap_u8() != 1 {
+            return Err(DepotError::Forge(
+                "gitlab webhook token mismatch".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn parse_webhook(&self, headers: &BTreeMap<String, String>, body: &[u8]) -> Result<ForgeEvent> {
+        let event_header = header_value(headers, "x-gitlab-event")
+            .ok_or_else(|| DepotError::Forge("missing X-Gitlab-Event header".to_string()))?;
+        let delivery_id = header_value(headers, "x-gitlab-event-uuid")
+            .or_else(|| header_value(headers, "x-gitlab-webhook-uuid"))
+            .map(ToOwned::to_owned);
+
+        let payload: Value = serde_json::from_slice(body)?;
+        let repo = self.extract_repo(&payload)?;
+        let event_name = payload
+            .get("event_name")
+            .or_else(|| payload.get("object_kind"))
+            .and_then(Value::as_str)
+            .unwrap_or(event_header);
+
+        let kind = match (event_header, event_name) {
+            ("Ping Hook", _) | (_, "ping") => ForgeEventKind::Ping,
+            ("Push Hook" | "Tag Push Hook", _) | (_, "push" | "tag_push") => {
+                let ref_name = payload
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| DepotError::Forge("gitlab push payload missing 'ref'".into()))?
+                    .to_string();
+                let after_sha = payload
+                    .get("after")
+                    .or_else(|| payload.get("checkout_sha"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| DepotError::Forge("gitlab push payload missing 'after'".into()))?
+                    .to_string();
+                ForgeEventKind::Push {
+                    ref_name,
+                    after_sha,
+                }
+            }
+            ("System Hook", "project_create") | (_, "project_create") => {
+                ForgeEventKind::RepositoryCreated
+            }
+            ("System Hook", "project_destroy") | (_, "project_destroy") => {
+                ForgeEventKind::RepositoryDeleted
+            }
+            ("System Hook", "project_rename" | "project_transfer")
+            | (_, "project_rename" | "project_transfer") => {
+                let previous_name = payload
+                    .get("old_path_with_namespace")
+                    .and_then(Value::as_str)
+                    .map(|p| p.rsplit_once('/').map_or(p, |(_, name)| name).to_string());
+                ForgeEventKind::RepositoryRenamed { previous_name }
+            }
+            ("System Hook", "project_archive") | (_, "project_archive") => {
+                ForgeEventKind::RepositoryArchived
+            }
+            ("System Hook", "project_update") | (_, "project_update") => {
+                ForgeEventKind::RepositoryUpdated
+            }
+            ("System Hook", "group_create" | "group_rename" | "group_update")
+            | (_, "group_create" | "group_rename" | "group_update") => {
+                let organization = payload
+                    .get("full_path")
+                    .or_else(|| payload.get("path"))
+                    .or_else(|| payload.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                ForgeEventKind::OrgMetadataUpdated { organization }
+            }
+            _ => ForgeEventKind::Other(event_name.to_string()),
+        };
+
+        Ok(ForgeEvent {
+            delivery_id,
+            repo,
+            kind,
+        })
+    }
+
+    async fn fetch_repo_metadata(&self, repo: &RepoId) -> Result<ForgeRepoMetadata> {
+        let base = self.config.api_url.trim_end_matches('/');
+        let encoded_path = format!("{}%2F{}", repo.owner.replace('/', "%2F"), repo.name);
+        let url = format!("{base}/projects/{encoded_path}");
+
+        let mut req = self
+            .http
+            .get(&url)
+            .header("User-Agent", format!("agent-depot/{}", crate::VERSION));
+
+        if let Some(env_key) = &self.config.token_env
+            && let Ok(token) = std::env::var(env_key)
+            && !token.is_empty()
+        {
+            req = req.header("PRIVATE-TOKEN", token);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        #[derive(Deserialize)]
+        struct GitLabProjectResponse {
+            http_url_to_repo: String,
+            default_branch: Option<String>,
+            archived: bool,
+            visibility: String,
+        }
+
+        let data: GitLabProjectResponse = resp.json().await?;
+        Ok(ForgeRepoMetadata {
+            repo: repo.clone(),
+            clone_url: data.http_url_to_repo,
+            default_branch: data.default_branch.unwrap_or_else(|| "main".to_string()),
+            archived: data.archived,
+            private: data.visibility != "public",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn verifies_gitlab_token_constant_time() {
+        let forge = GitLabForge::new(GitLabConfig::default());
+        let secret = "gl-secret-token";
+
+        assert!(
+            forge
+                .verify_webhook(&headers(&[("X-Gitlab-Token", secret)]), b"{}", secret)
+                .is_ok()
+        );
+        assert!(
+            forge
+                .verify_webhook(
+                    &headers(&[("X-Gitlab-Token", "wrong-token")]),
+                    b"{}",
+                    secret
+                )
+                .is_err()
+        );
+        assert!(
+            forge
+                .verify_webhook(&BTreeMap::new(), b"{}", secret)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_gitlab_push_and_system_hooks() {
+        let forge = GitLabForge::new(GitLabConfig::default());
+
+        let push_body = br#"{
+            "object_kind": "push",
+            "ref": "refs/heads/main",
+            "after": "abcdef0123456789abcdef0123456789abcdef01",
+            "project": {"path_with_namespace": "ergondev/agent-depot"}
+        }"#;
+        let push = forge
+            .parse_webhook(
+                &headers(&[
+                    ("X-Gitlab-Event", "Push Hook"),
+                    ("X-Gitlab-Event-UUID", "gl-1"),
+                ]),
+                push_body,
+            )
+            .unwrap();
+        assert_eq!(push.delivery_id.as_deref(), Some("gl-1"));
+        assert_eq!(
+            push.repo,
+            Some(RepoId::new("gitlab", "ergondev", "agent-depot").unwrap())
+        );
+        assert_eq!(
+            push.kind,
+            ForgeEventKind::Push {
+                ref_name: "refs/heads/main".to_string(),
+                after_sha: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+            }
+        );
+
+        let created = forge
+            .parse_webhook(
+                &headers(&[("X-Gitlab-Event", "System Hook")]),
+                br#"{"event_name":"project_create","path_with_namespace":"ergondev/new-proj"}"#,
+            )
+            .unwrap();
+        assert_eq!(created.kind, ForgeEventKind::RepositoryCreated);
+
+        let renamed = forge
+            .parse_webhook(
+                &headers(&[("X-Gitlab-Event", "System Hook")]),
+                br#"{
+                    "event_name": "project_rename",
+                    "path_with_namespace": "ergondev/new-proj",
+                    "old_path_with_namespace": "ergondev/old-proj"
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            renamed.kind,
+            ForgeEventKind::RepositoryRenamed {
+                previous_name: Some("old-proj".to_string()),
+            }
+        );
+
+        let org = forge
+            .parse_webhook(
+                &headers(&[("X-Gitlab-Event", "System Hook")]),
+                br#"{"event_name":"group_rename","full_path":"ergondev"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            org.kind,
+            ForgeEventKind::OrgMetadataUpdated {
+                organization: "ergondev".to_string(),
+            }
+        );
+    }
+}

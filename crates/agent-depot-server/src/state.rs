@@ -6,6 +6,8 @@ use std::time::Instant;
 use agent_depot::{Config, NodeStatus, VERSION};
 
 use crate::metrics::Metrics;
+use crate::reconciler::ReconcileQueue;
+use crate::webhooks::WebhookRegistry;
 
 /// Shared runtime state across HTTP and gRPC servers.
 #[derive(Clone)]
@@ -20,6 +22,8 @@ struct AppStateInner {
     http_addr: SocketAddr,
     grpc_addr: SocketAddr,
     metrics: Metrics,
+    webhooks: WebhookRegistry,
+    reconcile_queue: ReconcileQueue,
 }
 
 impl AppState {
@@ -28,6 +32,24 @@ impl AppState {
         config: Config,
         http_addr: SocketAddr,
         grpc_addr: SocketAddr,
+    ) -> Result<Self, prometheus::Error> {
+        let webhooks = WebhookRegistry::from_config(&config);
+        Self::with_components(
+            config,
+            http_addr,
+            grpc_addr,
+            webhooks,
+            ReconcileQueue::new(),
+        )
+    }
+
+    /// Create a new [`AppState`] with explicit webhook registry and reconciliation queue.
+    pub fn with_components(
+        config: Config,
+        http_addr: SocketAddr,
+        grpc_addr: SocketAddr,
+        webhooks: WebhookRegistry,
+        reconcile_queue: ReconcileQueue,
     ) -> Result<Self, prometheus::Error> {
         let sync_mode = config.sync.mode.to_string();
         let metrics = Metrics::new(&config.node.id, VERSION, &sync_mode)?;
@@ -41,6 +63,8 @@ impl AppState {
                 http_addr,
                 grpc_addr,
                 metrics,
+                webhooks,
+                reconcile_queue,
             }),
         })
     }
@@ -64,6 +88,16 @@ impl AppState {
     /// Borrow the Prometheus metrics registry.
     pub fn metrics(&self) -> &Metrics {
         &self.inner.metrics
+    }
+
+    /// Borrow the configured webhook registry.
+    pub fn webhooks(&self) -> &WebhookRegistry {
+        &self.inner.webhooks
+    }
+
+    /// Borrow the deduplicated reconciliation work queue.
+    pub fn reconcile_queue(&self) -> &ReconcileQueue {
+        &self.inner.reconcile_queue
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.

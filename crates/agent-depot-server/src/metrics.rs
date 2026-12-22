@@ -6,6 +6,9 @@ pub struct Metrics {
     registry: Registry,
     http_requests_total: IntCounterVec,
     grpc_requests_total: IntCounterVec,
+    webhooks_total: IntCounterVec,
+    webhook_verification_failures_total: IntCounterVec,
+    reconcile_runs_total: IntCounterVec,
     ready: IntGauge,
     #[allow(dead_code)]
     build_info: IntGaugeVec,
@@ -34,6 +37,33 @@ impl Metrics {
         )?;
         registry.register(Box::new(grpc_requests_total.clone()))?;
 
+        let webhooks_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_webhooks_total",
+                "Total number of verified webhooks received by agent-depot",
+            ),
+            &["forge", "event"],
+        )?;
+        registry.register(Box::new(webhooks_total.clone()))?;
+
+        let webhook_verification_failures_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_webhook_verification_failures_total",
+                "Total number of webhook verification failures",
+            ),
+            &["forge", "reason"],
+        )?;
+        registry.register(Box::new(webhook_verification_failures_total.clone()))?;
+
+        let reconcile_runs_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_reconcile_runs_total",
+                "Total number of reconciliation runs executed by agent-depot",
+            ),
+            &["trigger", "result"],
+        )?;
+        registry.register(Box::new(reconcile_runs_total.clone()))?;
+
         let ready = IntGauge::new(
             "agent_depot_ready",
             "Readiness state of the agent-depot node (1 = ready, 0 = not ready or draining)",
@@ -56,6 +86,9 @@ impl Metrics {
             registry,
             http_requests_total,
             grpc_requests_total,
+            webhooks_total,
+            webhook_verification_failures_total,
+            reconcile_runs_total,
             ready,
             build_info,
         })
@@ -78,6 +111,25 @@ impl Metrics {
     pub fn record_grpc_request(&self, method: &str, code: &str) {
         self.grpc_requests_total
             .with_label_values(&[method, code])
+            .inc();
+    }
+
+    /// Increment the verified webhook counter.
+    pub fn record_webhook(&self, forge: &str, event: &str) {
+        self.webhooks_total.with_label_values(&[forge, event]).inc();
+    }
+
+    /// Increment the webhook verification failure counter.
+    pub fn record_webhook_verification_failure(&self, forge: &str, reason: &str) {
+        self.webhook_verification_failures_total
+            .with_label_values(&[forge, reason])
+            .inc();
+    }
+
+    /// Increment the reconciliation run counter.
+    pub fn record_reconcile_run(&self, trigger: &str, result: &str) {
+        self.reconcile_runs_total
+            .with_label_values(&[trigger, result])
             .inc();
     }
 
