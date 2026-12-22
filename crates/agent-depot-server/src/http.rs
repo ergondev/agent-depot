@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 
 use agent_depot::ProbeResponse;
 
+use crate::mirrors_service;
 use crate::state::AppState;
 use crate::webhooks::{handle_github_webhook, handle_gitlab_webhook};
 
@@ -21,6 +22,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
+        .merge(mirrors_service::routes())
         .route("/webhooks/github", post(handle_github_webhook))
         .route("/webhooks/gitlab", post(handle_gitlab_webhook))
         .layer(middleware::from_fn_with_state(

@@ -8,6 +8,7 @@ pub mod config;
 pub mod domain;
 pub mod error;
 pub mod forge;
+pub mod mirrors;
 pub mod traits;
 
 pub use client::{DepotClient, DepotGrpcClient, DepotHttpClient, ProbeResponse};
@@ -21,6 +22,7 @@ pub use forge::{
     Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, GitHubAppConfig, GitHubForge,
     GitLabConfig, GitLabForge,
 };
+pub use mirrors::{MirrorLayout, MirrorManager};
 pub use traits::CacheBackend;
 
 /// Crate version string.
