@@ -1,0 +1,16 @@
+[package]
+name = "agent-depot-proto"
+description = "Protobuf and gRPC service definitions for agent-depot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+
+[build-dependencies]
+protoc-bin-vendored.workspace = true
+tonic-build.workspace = true

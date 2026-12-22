@@ -1,0 +1,81 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use agent_depot::{Config, NodeStatus, VERSION};
+
+use crate::metrics::Metrics;
+
+/// Shared runtime state across HTTP and gRPC servers.
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<AppStateInner>,
+}
+
+struct AppStateInner {
+    config: Config,
+    started_at: Instant,
+    ready: AtomicBool,
+    http_addr: SocketAddr,
+    grpc_addr: SocketAddr,
+    metrics: Metrics,
+}
+
+impl AppState {
+    /// Create a new [`AppState`] starting in the non-ready (`ready = false`) state.
+    pub fn new(
+        config: Config,
+        http_addr: SocketAddr,
+        grpc_addr: SocketAddr,
+    ) -> Result<Self, prometheus::Error> {
+        let sync_mode = config.sync.mode.to_string();
+        let metrics = Metrics::new(&config.node.id, VERSION, &sync_mode)?;
+        metrics.set_ready(false);
+
+        Ok(Self {
+            inner: Arc::new(AppStateInner {
+                config,
+                started_at: Instant::now(),
+                ready: AtomicBool::new(false),
+                http_addr,
+                grpc_addr,
+                metrics,
+            }),
+        })
+    }
+
+    /// Update the node readiness state and mirror it to the readiness gauge.
+    pub fn set_ready(&self, ready: bool) {
+        self.inner.ready.store(ready, Ordering::SeqCst);
+        self.inner.metrics.set_ready(ready);
+    }
+
+    /// Return whether the node is currently ready to accept traffic.
+    pub fn is_ready(&self) -> bool {
+        self.inner.ready.load(Ordering::SeqCst)
+    }
+
+    /// Borrow the node configuration.
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    /// Borrow the Prometheus metrics registry.
+    pub fn metrics(&self) -> &Metrics {
+        &self.inner.metrics
+    }
+
+    /// Build a point-in-time [`NodeStatus`] snapshot.
+    pub fn status(&self) -> NodeStatus {
+        NodeStatus {
+            node_id: self.inner.config.node.id.clone(),
+            version: VERSION.to_string(),
+            sync_mode: self.inner.config.sync.mode,
+            ready: self.is_ready(),
+            uptime_seconds: self.inner.started_at.elapsed().as_secs(),
+            http_addr: self.inner.http_addr.to_string(),
+            grpc_addr: self.inner.grpc_addr.to_string(),
+        }
+    }
+}

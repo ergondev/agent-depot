@@ -1,0 +1,376 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::SyncMode;
+use crate::error::{DepotError, Result};
+
+/// Top-level `agent-depot` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    pub node: NodeConfig,
+    pub server: ServerConfig,
+    pub storage: StorageConfig,
+    pub sync: SyncConfig,
+    pub forges: Vec<ForgeConfig>,
+    pub observability: ObservabilityConfig,
+}
+
+/// Node identity settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeConfig {
+    /// Unique identifier for this node within a cluster.
+    pub id: String,
+    /// Optional region or availability zone label.
+    pub region: Option<String>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            id: "depot-local".to_string(),
+            region: None,
+        }
+    }
+}
+
+/// Network listener settings for HTTP and gRPC endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    /// Socket address for the HTTP API, health probes, and `/metrics`.
+    pub http_bind: SocketAddr,
+    /// Socket address for the gRPC `DepotService` listener.
+    pub grpc_bind: SocketAddr,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            http_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+            grpc_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
+        }
+    }
+}
+
+/// Local filesystem storage paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Directory storing bare Git repository mirrors.
+    pub mirrors_dir: PathBuf,
+    /// Directory storing managed Git worktrees.
+    pub worktrees_dir: PathBuf,
+    /// Directory storing cached icon blobs and manifests.
+    pub icons_dir: PathBuf,
+    /// Directory storing pull-through package and OCI cache artifacts.
+    pub cache_dir: PathBuf,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            mirrors_dir: PathBuf::from("/var/lib/agent-depot/mirrors"),
+            worktrees_dir: PathBuf::from("/var/lib/agent-depot/worktrees"),
+            icons_dir: PathBuf::from("/var/lib/agent-depot/icons"),
+            cache_dir: PathBuf::from("/var/lib/agent-depot/cache"),
+        }
+    }
+}
+
+/// Replication and cluster synchronization settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    /// Active topology mode for this node.
+    pub mode: SyncMode,
+    /// Upstream hub gRPC endpoint (required in [`SyncMode::CentralNode`]).
+    pub hub_endpoint: Option<String>,
+    /// Peer gRPC endpoints (used in [`SyncMode::PeerToPeer`]).
+    pub peers: Vec<String>,
+    /// Periodic reconciliation interval in seconds.
+    pub reconcile_interval_seconds: u64,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            mode: SyncMode::Standalone,
+            hub_endpoint: None,
+            peers: Vec::new(),
+            reconcile_interval_seconds: 300,
+        }
+    }
+}
+
+/// Supported Git forge kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeKind {
+    #[default]
+    GitHub,
+    GitLab,
+    Gitea,
+    Generic,
+}
+
+/// Upstream forge configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeConfig {
+    /// Logical forge name referenced in [`crate::RepoId::forge`].
+    pub name: String,
+    /// Forge implementation kind.
+    #[serde(default)]
+    pub kind: ForgeKind,
+    /// Base API URL for the forge.
+    pub api_url: String,
+    /// Environment variable name holding the API token.
+    pub token_env: Option<String>,
+    /// Environment variable name holding the webhook verification secret.
+    pub webhook_secret_env: Option<String>,
+}
+
+/// Structured log output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
+/// Logging and metrics settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    /// Tracing filter directive (e.g. `info`, `agent_depot=debug`).
+    pub log_level: String,
+    /// Log output format.
+    pub log_format: LogFormat,
+    /// Whether `/metrics` exposition is enabled.
+    pub metrics_enabled: bool,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            log_level: "info".to_string(),
+            log_format: LogFormat::Pretty,
+            metrics_enabled: true,
+        }
+    }
+}
+
+impl Config {
+    /// Parse a configuration from a TOML string.
+    pub fn from_toml_str(contents: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(contents)?;
+        Ok(cfg)
+    }
+
+    /// Load a configuration from a TOML file path.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let contents = std::fs::read_to_string(path)?;
+        Self::from_toml_str(&contents)
+    }
+
+    /// Load configuration from an optional TOML file, apply `AGENT_DEPOT_*`
+    /// environment overrides, and validate the resulting config.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let mut cfg = match path {
+            Some(p) => Self::from_file(p)?,
+            None => Self::default(),
+        };
+        cfg.apply_env_overrides()?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Apply `AGENT_DEPOT_*` environment variable overrides.
+    pub fn apply_env_overrides(&mut self) -> Result<()> {
+        self.apply_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Apply environment overrides using a custom lookup function (useful for tests).
+    pub fn apply_env_with<F>(&mut self, get_var: F) -> Result<()>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(id) = get_var("AGENT_DEPOT_NODE_ID") {
+            self.node.id = id;
+        }
+        if let Some(region) = get_var("AGENT_DEPOT_NODE_REGION") {
+            self.node.region = if region.is_empty() {
+                None
+            } else {
+                Some(region)
+            };
+        }
+        if let Some(addr) = get_var("AGENT_DEPOT_HTTP_BIND") {
+            self.server.http_bind = addr.parse().map_err(|e| {
+                DepotError::Config(format!("invalid AGENT_DEPOT_HTTP_BIND '{addr}': {e}"))
+            })?;
+        }
+        if let Some(addr) = get_var("AGENT_DEPOT_GRPC_BIND") {
+            self.server.grpc_bind = addr.parse().map_err(|e| {
+                DepotError::Config(format!("invalid AGENT_DEPOT_GRPC_BIND '{addr}': {e}"))
+            })?;
+        }
+        if let Some(dir) = get_var("AGENT_DEPOT_MIRRORS_DIR") {
+            self.storage.mirrors_dir = PathBuf::from(dir);
+        }
+        if let Some(dir) = get_var("AGENT_DEPOT_WORKTREES_DIR") {
+            self.storage.worktrees_dir = PathBuf::from(dir);
+        }
+        if let Some(dir) = get_var("AGENT_DEPOT_ICONS_DIR") {
+            self.storage.icons_dir = PathBuf::from(dir);
+        }
+        if let Some(dir) = get_var("AGENT_DEPOT_CACHE_DIR") {
+            self.storage.cache_dir = PathBuf::from(dir);
+        }
+        if let Some(mode) = get_var("AGENT_DEPOT_SYNC_MODE") {
+            self.sync.mode = mode.parse()?;
+        }
+        if let Some(hub) = get_var("AGENT_DEPOT_HUB_ENDPOINT") {
+            self.sync.hub_endpoint = if hub.is_empty() { None } else { Some(hub) };
+        }
+        if let Some(peers) = get_var("AGENT_DEPOT_PEERS") {
+            self.sync.peers = peers
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        if let Some(level) = get_var("AGENT_DEPOT_LOG_LEVEL") {
+            self.observability.log_level = level;
+        }
+        if let Some(format) = get_var("AGENT_DEPOT_LOG_FORMAT") {
+            self.observability.log_format = match format.trim().to_ascii_lowercase().as_str() {
+                "pretty" => LogFormat::Pretty,
+                "json" => LogFormat::Json,
+                other => {
+                    return Err(DepotError::Config(format!(
+                        "invalid AGENT_DEPOT_LOG_FORMAT '{other}'; expected pretty or json"
+                    )));
+                }
+            };
+        }
+        if let Some(enabled) = get_var("AGENT_DEPOT_METRICS_ENABLED") {
+            self.observability.metrics_enabled = enabled.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_METRICS_ENABLED '{enabled}': {e}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Validate configuration invariants.
+    pub fn validate(&self) -> Result<()> {
+        if self.node.id.trim().is_empty() {
+            return Err(DepotError::Config("node.id must not be empty".to_string()));
+        }
+        if self.sync.mode == SyncMode::CentralNode && self.sync.hub_endpoint.is_none() {
+            return Err(DepotError::Config(
+                "sync.hub_endpoint is required when sync.mode is central_node".to_string(),
+            ));
+        }
+        for forge in &self.forges {
+            if forge.name.trim().is_empty() {
+                return Err(DepotError::Config(
+                    "forge.name must not be empty".to_string(),
+                ));
+            }
+            if forge.api_url.trim().is_empty() {
+                return Err(DepotError::Config(format!(
+                    "forge '{}' api_url must not be empty",
+                    forge.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.sync.mode, SyncMode::Standalone);
+    }
+
+    #[test]
+    fn parses_toml_and_applies_env_overrides() {
+        let toml_src = r#"
+            [node]
+            id = "node-alpha"
+            region = "eu-central"
+
+            [server]
+            http_bind = "0.0.0.0:8081"
+            grpc_bind = "0.0.0.0:9091"
+
+            [storage]
+            mirrors_dir = "/srv/depot/mirrors"
+            worktrees_dir = "/srv/depot/worktrees"
+            icons_dir = "/srv/depot/icons"
+            cache_dir = "/srv/depot/cache"
+
+            [sync]
+            mode = "central_hub"
+
+            [[forges]]
+            name = "github"
+            kind = "git_hub"
+            api_url = "https://api.github.com"
+            token_env = "GITHUB_TOKEN"
+        "#;
+
+        let mut cfg = Config::from_toml_str(toml_src).unwrap();
+        assert_eq!(cfg.node.id, "node-alpha");
+        assert_eq!(cfg.sync.mode, SyncMode::CentralHub);
+        assert_eq!(cfg.forges.len(), 1);
+
+        let overrides = HashMap::from([
+            ("AGENT_DEPOT_NODE_ID", "node-override"),
+            ("AGENT_DEPOT_SYNC_MODE", "peer_to_peer"),
+            (
+                "AGENT_DEPOT_PEERS",
+                "http://peer-a:9090, http://peer-b:9090",
+            ),
+            ("AGENT_DEPOT_LOG_FORMAT", "json"),
+        ]);
+
+        cfg.apply_env_with(|k| overrides.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        cfg.validate().unwrap();
+
+        assert_eq!(cfg.node.id, "node-override");
+        assert_eq!(cfg.sync.mode, SyncMode::PeerToPeer);
+        assert_eq!(
+            cfg.sync.peers,
+            vec!["http://peer-a:9090", "http://peer-b:9090"]
+        );
+        assert_eq!(cfg.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn central_node_requires_hub_endpoint() {
+        let mut cfg = Config::default();
+        cfg.sync.mode = SyncMode::CentralNode;
+        assert!(cfg.validate().is_err());
+
+        cfg.sync.hub_endpoint = Some("http://hub.example.org:9090".to_string());
+        assert!(cfg.validate().is_ok());
+    }
+}
