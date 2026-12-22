@@ -18,6 +18,9 @@ pub struct Metrics {
     mirror_sync_total: IntCounterVec,
     mirror_sync_duration_seconds: HistogramVec,
     mirrors_managed: IntGauge,
+    cache_requests_total: IntCounterVec,
+    cache_stored_bytes: IntGauge,
+    cache_upstream_duration_seconds: HistogramVec,
 }
 
 impl Metrics {
@@ -112,6 +115,30 @@ impl Metrics {
         )?;
         registry.register(Box::new(mirrors_managed.clone()))?;
 
+        let cache_requests_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_cache_requests_total",
+                "Total number of pull-through cache requests by backend and result",
+            ),
+            &["backend", "result"],
+        )?;
+        registry.register(Box::new(cache_requests_total.clone()))?;
+
+        let cache_stored_bytes = IntGauge::new(
+            "agent_depot_cache_stored_bytes",
+            "Total unique bytes currently stored in the pull-through disk cache",
+        )?;
+        registry.register(Box::new(cache_stored_bytes.clone()))?;
+
+        let cache_upstream_duration_seconds = HistogramVec::new(
+            HistogramOpts::new(
+                "agent_depot_cache_upstream_duration_seconds",
+                "Duration of upstream pull-through cache fetches in seconds",
+            ),
+            &["backend"],
+        )?;
+        registry.register(Box::new(cache_upstream_duration_seconds.clone()))?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -124,6 +151,9 @@ impl Metrics {
             mirror_sync_total,
             mirror_sync_duration_seconds,
             mirrors_managed,
+            cache_requests_total,
+            cache_stored_bytes,
+            cache_upstream_duration_seconds,
         })
     }
 
@@ -180,6 +210,26 @@ impl Metrics {
         self.reconcile_runs_total
             .with_label_values(&[trigger, result])
             .inc();
+    }
+
+    /// Increment the pull-through cache request counter.
+    pub fn record_cache_request(&self, backend: &str, result: &str) {
+        self.cache_requests_total
+            .with_label_values(&[backend, result])
+            .inc();
+    }
+
+    /// Update the gauge tracking unique bytes stored in the pull-through cache.
+    pub fn set_cache_stored_bytes(&self, bytes: u64) {
+        self.cache_stored_bytes
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+
+    /// Observe an upstream pull-through cache fetch duration in seconds.
+    pub fn observe_cache_upstream_duration(&self, backend: &str, duration_seconds: f64) {
+        self.cache_upstream_duration_seconds
+            .with_label_values(&[backend])
+            .observe(duration_seconds);
     }
 
     /// Encode all registered metrics in Prometheus text exposition format.

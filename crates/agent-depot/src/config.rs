@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cache::{DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL};
 use crate::domain::SyncMode;
 use crate::error::{DepotError, Result};
 
@@ -16,6 +17,7 @@ pub struct Config {
     pub sync: SyncConfig,
     pub forges: Vec<ForgeConfig>,
     pub observability: ObservabilityConfig,
+    pub cache: CacheConfig,
 }
 
 /// Node identity settings.
@@ -167,6 +169,35 @@ impl Default for ObservabilityConfig {
     }
 }
 
+/// Pull-through cache settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Optional global maximum cache size in bytes. `None` means unlimited.
+    pub max_bytes: Option<u64>,
+    /// Cargo sparse registry pull-through cache configuration.
+    pub cargo: CargoCacheConfig,
+}
+
+/// Cargo sparse registry cache configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CargoCacheConfig {
+    /// Upstream Cargo sparse index base URL.
+    pub upstream_index_url: String,
+    /// Upstream Cargo crate download base URL (or URL template with `{crate}` / `{version}`).
+    pub upstream_download_url: String,
+}
+
+impl Default for CargoCacheConfig {
+    fn default() -> Self {
+        Self {
+            upstream_index_url: DEFAULT_CARGO_INDEX_URL.to_string(),
+            upstream_download_url: DEFAULT_CARGO_DOWNLOAD_URL.to_string(),
+        }
+    }
+}
+
 impl Config {
     /// Parse a configuration from a TOML string.
     pub fn from_toml_str(contents: &str) -> Result<Self> {
@@ -268,6 +299,23 @@ impl Config {
                     "invalid AGENT_DEPOT_METRICS_ENABLED '{enabled}': {e}"
                 ))
             })?;
+        }
+        if let Some(url) = get_var("AGENT_DEPOT_CARGO_INDEX_URL") {
+            self.cache.cargo.upstream_index_url = url;
+        }
+        if let Some(url) = get_var("AGENT_DEPOT_CARGO_DOWNLOAD_URL") {
+            self.cache.cargo.upstream_download_url = url;
+        }
+        if let Some(max_bytes) = get_var("AGENT_DEPOT_CACHE_MAX_BYTES") {
+            self.cache.max_bytes = if max_bytes.trim().is_empty() {
+                None
+            } else {
+                Some(max_bytes.parse::<u64>().map_err(|e| {
+                    DepotError::Config(format!(
+                        "invalid AGENT_DEPOT_CACHE_MAX_BYTES '{max_bytes}': {e}"
+                    ))
+                })?)
+            };
         }
         Ok(())
     }

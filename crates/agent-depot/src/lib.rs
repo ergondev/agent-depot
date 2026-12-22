@@ -3,6 +3,7 @@
 //! Provides configuration loading, core domain types, forge and cache traits,
 //! and typed gRPC and HTTP clients for interacting with `agent-depot` nodes.
 
+pub mod cache;
 pub mod client;
 pub mod config;
 pub mod domain;
@@ -11,10 +12,14 @@ pub mod forge;
 pub mod mirrors;
 pub mod traits;
 
+pub use cache::{
+    CACHE_BACKEND_CARGO, CacheFetchResponse, CacheOutcome, CacheStats, CargoSparseCache,
+    DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL, DiskCacheStore, EvictionReport,
+};
 pub use client::{DepotClient, DepotGrpcClient, DepotHttpClient, ProbeResponse};
 pub use config::{
-    Config, ForgeConfig, ForgeKind, LogFormat, NodeConfig, ObservabilityConfig, ServerConfig,
-    StorageConfig, SyncConfig,
+    CacheConfig, CargoCacheConfig, Config, ForgeConfig, ForgeKind, LogFormat, NodeConfig,
+    ObservabilityConfig, ServerConfig, StorageConfig, SyncConfig,
 };
 pub use domain::{CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
 pub use error::{DepotError, Result};
