@@ -9,6 +9,10 @@ use axum::routing::{get, post};
 
 use agent_depot::ProbeResponse;
 
+use crate::icons_service::{
+    get_icon_manifest_http, get_org_icon_http, get_repo_icon_http, put_org_icon_http,
+    put_repo_icon_http, sync_icons_http,
+};
 use crate::state::AppState;
 use crate::webhooks::{handle_github_webhook, handle_gitlab_webhook};
 
@@ -21,6 +25,16 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
+        .route("/v1/icons/manifest", get(get_icon_manifest_http))
+        .route(
+            "/v1/icons/{org}",
+            get(get_org_icon_http).put(put_org_icon_http),
+        )
+        .route(
+            "/v1/icons/{org}/{repo}",
+            get(get_repo_icon_http).put(put_repo_icon_http),
+        )
+        .route("/v1/sync/icons", post(sync_icons_http))
         .route("/webhooks/github", post(handle_github_webhook))
         .route("/webhooks/gitlab", post(handle_gitlab_webhook))
         .layer(middleware::from_fn_with_state(

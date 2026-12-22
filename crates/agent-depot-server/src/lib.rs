@@ -2,6 +2,7 @@
 
 pub mod grpc;
 pub mod http;
+pub mod icons_service;
 pub mod metrics;
 pub mod reconciler;
 pub mod state;

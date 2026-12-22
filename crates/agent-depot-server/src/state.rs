@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use agent_depot::{Config, NodeStatus, VERSION};
+use agent_depot::{Config, IconStore, NodeStatus, ProjectionConfig, VERSION};
 
 use crate::metrics::Metrics;
 use crate::reconciler::ReconcileQueue;
@@ -24,6 +24,7 @@ struct AppStateInner {
     metrics: Metrics,
     webhooks: WebhookRegistry,
     reconcile_queue: ReconcileQueue,
+    icon_store: IconStore,
 }
 
 impl AppState {
@@ -55,6 +56,16 @@ impl AppState {
         let metrics = Metrics::new(&config.node.id, VERSION, &sync_mode)?;
         metrics.set_ready(false);
 
+        let projection = config.storage.icons_projection_dir.clone().map(|dir| {
+            ProjectionConfig::new(dir)
+                .with_template(config.storage.icons_projection_template.clone())
+        });
+        let icon_store =
+            IconStore::new(config.storage.icons_dir.clone()).with_projection(projection);
+        if let Ok(count) = icon_store.count() {
+            metrics.set_icons_stored(count);
+        }
+
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 config,
@@ -65,6 +76,7 @@ impl AppState {
                 metrics,
                 webhooks,
                 reconcile_queue,
+                icon_store,
             }),
         })
     }
@@ -98,6 +110,11 @@ impl AppState {
     /// Borrow the deduplicated reconciliation work queue.
     pub fn reconcile_queue(&self) -> &ReconcileQueue {
         &self.inner.reconcile_queue
+    }
+
+    /// Borrow the content-addressed canonical icon store.
+    pub fn icon_store(&self) -> &IconStore {
+        &self.inner.icon_store
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.

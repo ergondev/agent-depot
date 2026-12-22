@@ -51,6 +51,7 @@ dependencies = [
  "agent-depot",
  "agent-depot-proto",
  "axum 0.8.9",
+ "chrono",
  "prometheus",
  "reqwest",
  "serde",

@@ -23,6 +23,10 @@ pub enum DepotError {
     #[error("cache error: {0}")]
     Cache(String),
 
+    /// Icon storage, validation, or synchronization error.
+    #[error("icon error: {0}")]
+    Icon(String),
+
     /// Underlying I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
