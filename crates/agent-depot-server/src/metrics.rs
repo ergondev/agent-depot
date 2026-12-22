@@ -12,6 +12,9 @@ pub struct Metrics {
     webhooks_total: IntCounterVec,
     webhook_verification_failures_total: IntCounterVec,
     reconcile_runs_total: IntCounterVec,
+    icons_stored: IntGauge,
+    icon_requests_total: IntCounterVec,
+    icon_sync_total: IntCounterVec,
     ready: IntGauge,
     #[allow(dead_code)]
     build_info: IntGaugeVec,
@@ -72,6 +75,30 @@ impl Metrics {
             &["trigger", "result"],
         )?;
         registry.register(Box::new(reconcile_runs_total.clone()))?;
+
+        let icons_stored = IntGauge::new(
+            "agent_depot_icons_stored",
+            "Number of canonical icons currently stored on this agent-depot node",
+        )?;
+        registry.register(Box::new(icons_stored.clone()))?;
+
+        let icon_requests_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_icon_requests_total",
+                "Total number of icon requests handled by agent-depot",
+            ),
+            &["operation", "result"],
+        )?;
+        registry.register(Box::new(icon_requests_total.clone()))?;
+
+        let icon_sync_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_icon_sync_total",
+                "Total number of cross-node icon sync operations",
+            ),
+            &["mode", "direction", "result"],
+        )?;
+        registry.register(Box::new(icon_sync_total.clone()))?;
 
         let ready = IntGauge::new(
             "agent_depot_ready",
@@ -146,6 +173,9 @@ impl Metrics {
             webhooks_total,
             webhook_verification_failures_total,
             reconcile_runs_total,
+            icons_stored,
+            icon_requests_total,
+            icon_sync_total,
             ready,
             build_info,
             mirror_sync_total,
@@ -209,6 +239,25 @@ impl Metrics {
     pub fn record_reconcile_run(&self, trigger: &str, result: &str) {
         self.reconcile_runs_total
             .with_label_values(&[trigger, result])
+            .inc();
+    }
+
+    /// Update the gauge of canonical icons currently stored.
+    pub fn set_icons_stored(&self, count: usize) {
+        self.icons_stored.set(count as i64);
+    }
+
+    /// Increment the icon request counter.
+    pub fn record_icon_request(&self, operation: &str, result: &str) {
+        self.icon_requests_total
+            .with_label_values(&[operation, result])
+            .inc();
+    }
+
+    /// Increment the cross-node icon sync counter.
+    pub fn record_icon_sync(&self, mode: &str, direction: &str, result: &str) {
+        self.icon_sync_total
+            .with_label_values(&[mode, direction, result])
             .inc();
     }
 

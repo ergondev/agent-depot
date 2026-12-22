@@ -68,6 +68,10 @@ pub struct StorageConfig {
     pub worktrees_dir: PathBuf,
     /// Directory storing cached icon blobs and manifests.
     pub icons_dir: PathBuf,
+    /// Optional directory where canonical icons are atomically projected for host tools/UIs.
+    pub icons_projection_dir: Option<PathBuf>,
+    /// Optional filename template for projected icons (supports `{org}`, `{repo}`, `{key}`, `{ext}`).
+    pub icons_projection_template: Option<String>,
     /// Directory storing pull-through package and OCI cache artifacts.
     pub cache_dir: PathBuf,
 }
@@ -78,6 +82,8 @@ impl Default for StorageConfig {
             mirrors_dir: PathBuf::from("/var/lib/agent-depot/mirrors"),
             worktrees_dir: PathBuf::from("/var/lib/agent-depot/worktrees"),
             icons_dir: PathBuf::from("/var/lib/agent-depot/icons"),
+            icons_projection_dir: None,
+            icons_projection_template: None,
             cache_dir: PathBuf::from("/var/lib/agent-depot/cache"),
         }
     }
@@ -89,9 +95,12 @@ impl Default for StorageConfig {
 pub struct SyncConfig {
     /// Active topology mode for this node.
     pub mode: SyncMode,
-    /// Upstream hub gRPC endpoint (required in [`SyncMode::CentralNode`]).
+    /// Upstream hub endpoint (required in [`SyncMode::CentralNode`]).
+    #[serde(alias = "central_url")]
     pub hub_endpoint: Option<String>,
-    /// Peer gRPC endpoints (used in [`SyncMode::PeerToPeer`]).
+    /// Whether a [`SyncMode::CentralNode`] should push newer local icon updates back to the hub.
+    pub push_to_hub: bool,
+    /// Peer endpoints (used in [`SyncMode::PeerToPeer`]).
     pub peers: Vec<String>,
     /// Periodic reconciliation interval in seconds.
     pub reconcile_interval_seconds: u64,
@@ -104,6 +113,7 @@ impl Default for SyncConfig {
         Self {
             mode: SyncMode::Standalone,
             hub_endpoint: None,
+            push_to_hub: false,
             peers: Vec::new(),
             reconcile_interval_seconds: 300,
             reconcile_jitter_seconds: 30,
@@ -262,6 +272,20 @@ impl Config {
         if let Some(dir) = get_var("AGENT_DEPOT_ICONS_DIR") {
             self.storage.icons_dir = PathBuf::from(dir);
         }
+        if let Some(dir) = get_var("AGENT_DEPOT_ICONS_PROJECTION_DIR") {
+            self.storage.icons_projection_dir = if dir.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(dir))
+            };
+        }
+        if let Some(template) = get_var("AGENT_DEPOT_ICONS_PROJECTION_TEMPLATE") {
+            self.storage.icons_projection_template = if template.is_empty() {
+                None
+            } else {
+                Some(template)
+            };
+        }
         if let Some(dir) = get_var("AGENT_DEPOT_CACHE_DIR") {
             self.storage.cache_dir = PathBuf::from(dir);
         }
@@ -270,6 +294,13 @@ impl Config {
         }
         if let Some(hub) = get_var("AGENT_DEPOT_HUB_ENDPOINT") {
             self.sync.hub_endpoint = if hub.is_empty() { None } else { Some(hub) };
+        }
+        if let Some(push) = get_var("AGENT_DEPOT_SYNC_PUSH_TO_HUB") {
+            self.sync.push_to_hub = push.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_SYNC_PUSH_TO_HUB '{push}': {e}"
+                ))
+            })?;
         }
         if let Some(peers) = get_var("AGENT_DEPOT_PEERS") {
             self.sync.peers = peers

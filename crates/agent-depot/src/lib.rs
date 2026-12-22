@@ -9,6 +9,7 @@ pub mod config;
 pub mod domain;
 pub mod error;
 pub mod forge;
+pub mod icons;
 pub mod mirrors;
 pub mod traits;
 
@@ -26,6 +27,10 @@ pub use error::{DepotError, Result};
 pub use forge::{
     Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, GitHubAppConfig, GitHubForge,
     GitLabConfig, GitLabForge,
+};
+pub use icons::{
+    CANONICAL_FAVICON_FILENAMES, IconKey, IconManifest, IconMediaType, IconStore, ProjectionConfig,
+    compute_sha256,
 };
 pub use mirrors::{MirrorLayout, MirrorManager};
 pub use traits::CacheBackend;

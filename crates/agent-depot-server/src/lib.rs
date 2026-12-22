@@ -3,6 +3,7 @@
 pub mod cache_service;
 pub mod grpc;
 pub mod http;
+pub mod icons_service;
 pub mod metrics;
 pub mod mirrors_service;
 pub mod reconciler;

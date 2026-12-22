@@ -6,6 +6,9 @@ use agent_depot_proto::v1::{
 };
 use tonic::{Request, Response, Status};
 
+use crate::icons_service::{
+    handle_grpc_get_icon_blob, handle_grpc_get_icon_manifest, handle_grpc_sync_peers,
+};
 use crate::mirrors_service;
 use crate::state::AppState;
 
@@ -63,33 +66,62 @@ impl DepotService for DepotGrpcService {
 
     async fn get_icon_manifest(
         &self,
-        _request: Request<GetIconManifestRequest>,
+        request: Request<GetIconManifestRequest>,
     ) -> Result<Response<GetIconManifestResponse>, Status> {
-        self.state
-            .metrics()
-            .record_grpc_request("GetIconManifest", "UNIMPLEMENTED");
-        Err(Status::unimplemented(
-            "GetIconManifest is not implemented yet",
-        ))
+        let prefix = request.into_inner().prefix;
+        match handle_grpc_get_icon_manifest(&self.state, &prefix) {
+            Ok(resp) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("GetIconManifest", "OK");
+                Ok(Response::new(resp))
+            }
+            Err(status) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("GetIconManifest", &format!("{:?}", status.code()));
+                Err(*status)
+            }
+        }
     }
 
     async fn get_icon_blob(
         &self,
-        _request: Request<GetIconBlobRequest>,
+        request: Request<GetIconBlobRequest>,
     ) -> Result<Response<GetIconBlobResponse>, Status> {
-        self.state
-            .metrics()
-            .record_grpc_request("GetIconBlob", "UNIMPLEMENTED");
-        Err(Status::unimplemented("GetIconBlob is not implemented yet"))
+        let id = request.into_inner().id;
+        match handle_grpc_get_icon_blob(&self.state, &id) {
+            Ok(resp) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("GetIconBlob", "OK");
+                Ok(Response::new(resp))
+            }
+            Err(status) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("GetIconBlob", &format!("{:?}", status.code()));
+                Err(*status)
+            }
+        }
     }
 
     async fn sync_peers(
         &self,
-        _request: Request<SyncPeersRequest>,
+        request: Request<SyncPeersRequest>,
     ) -> Result<Response<SyncPeersResponse>, Status> {
-        self.state
-            .metrics()
-            .record_grpc_request("SyncPeers", "UNIMPLEMENTED");
-        Err(Status::unimplemented("SyncPeers is not implemented yet"))
+        let req = request.into_inner();
+        match handle_grpc_sync_peers(&self.state, req.peer_ids, req.full_resync).await {
+            Ok(resp) => {
+                self.state.metrics().record_grpc_request("SyncPeers", "OK");
+                Ok(Response::new(resp))
+            }
+            Err(status) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("SyncPeers", &format!("{:?}", status.code()));
+                Err(*status)
+            }
+        }
     }
 }

@@ -86,13 +86,19 @@ async fn http_probes_metrics_status_and_grpc_end_to_end() {
         other => panic!("unexpected error variant: {other:?}"),
     }
 
-    // Remaining stubbed RPCs return UNIMPLEMENTED cleanly.
-    let err = grpc
+    // GetIconManifest returns an empty list on a fresh storage root; GetIconBlob returns NOT_FOUND.
+    let icon_manifest = grpc
         .get_icon_manifest(None)
         .await
-        .expect_err("GetIconManifest should be UNIMPLEMENTED");
+        .expect("GetIconManifest should succeed");
+    assert!(icon_manifest.icons.is_empty());
+
+    let err = grpc
+        .get_icon_blob("ergondev/nonexistent")
+        .await
+        .expect_err("GetIconBlob should return NOT_FOUND for missing icon");
     match err {
-        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::Unimplemented),
+        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::NotFound),
         other => panic!("unexpected error variant: {other:?}"),
     }
 
