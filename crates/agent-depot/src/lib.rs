@@ -7,6 +7,7 @@ pub mod client;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod forge;
 pub mod mirrors;
 pub mod traits;
 
@@ -17,8 +18,12 @@ pub use config::{
 };
 pub use domain::{CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
 pub use error::{DepotError, Result};
+pub use forge::{
+    Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, GitHubAppConfig, GitHubForge,
+    GitLabConfig, GitLabForge,
+};
 pub use mirrors::{MirrorLayout, MirrorManager};
-pub use traits::{CacheBackend, Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata};
+pub use traits::CacheBackend;
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

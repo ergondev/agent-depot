@@ -93,6 +93,8 @@ pub struct SyncConfig {
     pub peers: Vec<String>,
     /// Periodic reconciliation interval in seconds.
     pub reconcile_interval_seconds: u64,
+    /// Maximum random jitter in seconds added to periodic reconciliation intervals.
+    pub reconcile_jitter_seconds: u64,
 }
 
 impl Default for SyncConfig {
@@ -102,6 +104,7 @@ impl Default for SyncConfig {
             hub_endpoint: None,
             peers: Vec::new(),
             reconcile_interval_seconds: 300,
+            reconcile_jitter_seconds: 30,
         }
     }
 }

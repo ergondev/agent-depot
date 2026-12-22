@@ -4,10 +4,13 @@ pub mod grpc;
 pub mod http;
 pub mod metrics;
 pub mod mirrors_service;
+pub mod reconciler;
 pub mod state;
+pub mod webhooks;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use agent_depot::{Config, DepotError, Result};
 use tokio::net::TcpListener;
@@ -16,11 +19,16 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tracing::info;
 
 use crate::grpc::DepotGrpcService;
+use crate::reconciler::{
+    LoggingReconcileHandler, ReconcileHandler, ReconcileQueue, Reconciler, ReconcilerConfig,
+};
 use crate::state::AppState;
+use crate::webhooks::WebhookRegistry;
 
 /// Bound HTTP and gRPC daemon ready to serve traffic.
 pub struct DepotServer {
     state: AppState,
+    reconcile_handler: Arc<dyn ReconcileHandler>,
     http_listener: TcpListener,
     grpc_listener: TcpListener,
     http_addr: SocketAddr,
@@ -33,6 +41,24 @@ impl DepotServer {
     /// Readiness starts as `false` until [`Self::serve_with_shutdown`] begins
     /// accepting traffic.
     pub async fn bind(config: Config) -> Result<Self> {
+        let webhooks = WebhookRegistry::from_config(&config);
+        Self::bind_with_components(
+            config,
+            webhooks,
+            ReconcileQueue::new(),
+            Arc::new(LoggingReconcileHandler),
+        )
+        .await
+    }
+
+    /// Bind HTTP and gRPC listeners with explicit webhook registry, reconciliation queue,
+    /// and reconciliation handler.
+    pub async fn bind_with_components(
+        config: Config,
+        webhooks: WebhookRegistry,
+        reconcile_queue: ReconcileQueue,
+        reconcile_handler: Arc<dyn ReconcileHandler>,
+    ) -> Result<Self> {
         config.validate()?;
 
         let http_listener = TcpListener::bind(config.server.http_bind).await?;
@@ -41,11 +67,13 @@ impl DepotServer {
         let grpc_listener = TcpListener::bind(config.server.grpc_bind).await?;
         let grpc_addr = grpc_listener.local_addr()?;
 
-        let state = AppState::new(config, http_addr, grpc_addr)
-            .map_err(|e| DepotError::Internal(format!("failed to initialize metrics: {e}")))?;
+        let state =
+            AppState::with_components(config, http_addr, grpc_addr, webhooks, reconcile_queue)
+                .map_err(|e| DepotError::Internal(format!("failed to initialize metrics: {e}")))?;
 
         Ok(Self {
             state,
+            reconcile_handler,
             http_listener,
             grpc_listener,
             http_addr,
@@ -99,10 +127,22 @@ impl DepotServer {
             let _ = http_shutdown_rx.wait_for(|&stopped| stopped).await;
         };
 
-        let mut grpc_shutdown_rx = shutdown_rx;
+        let mut grpc_shutdown_rx = shutdown_rx.clone();
         let grpc_shutdown = async move {
             let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
         };
+
+        let reconciler_cfg = ReconcilerConfig::from_seconds(
+            state.config().sync.reconcile_interval_seconds,
+            state.config().sync.reconcile_jitter_seconds,
+        );
+        let reconciler = Reconciler::new(
+            reconciler_cfg,
+            state.reconcile_queue().clone(),
+            state.metrics().clone(),
+            self.reconcile_handler,
+        );
+        let reconciler_fut = reconciler.run(shutdown_rx);
 
         state.set_ready(true);
         info!(
@@ -128,7 +168,7 @@ impl DepotServer {
                 .map_err(DepotError::from)
         };
 
-        let (http_res, grpc_res) = tokio::join!(http_fut, grpc_fut);
+        let (http_res, grpc_res, ()) = tokio::join!(http_fut, grpc_fut, reconciler_fut);
         coordinator.abort();
 
         http_res?;

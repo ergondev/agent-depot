@@ -5,16 +5,17 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use agent_depot::ProbeResponse;
 
 use crate::mirrors_service;
 use crate::state::AppState;
+use crate::webhooks::{handle_github_webhook, handle_gitlab_webhook};
 
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-/// Build the `axum` HTTP router for health probes, metrics, and status endpoints.
+/// Build the `axum` HTTP router for health probes, metrics, webhooks, and status endpoints.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -22,6 +23,8 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
         .merge(mirrors_service::routes())
+        .route("/webhooks/github", post(handle_github_webhook))
+        .route("/webhooks/gitlab", post(handle_gitlab_webhook))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             record_http_metrics,
