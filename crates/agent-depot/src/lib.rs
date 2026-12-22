@@ -9,6 +9,7 @@ pub mod domain;
 pub mod error;
 pub mod forge;
 pub mod icons;
+pub mod mirrors;
 pub mod traits;
 
 pub use client::{DepotClient, DepotGrpcClient, DepotHttpClient, ProbeResponse};
@@ -26,6 +27,7 @@ pub use icons::{
     CANONICAL_FAVICON_FILENAMES, IconKey, IconManifest, IconMediaType, IconStore, ProjectionConfig,
     compute_sha256,
 };
+pub use mirrors::{MirrorLayout, MirrorManager};
 pub use traits::CacheBackend;
 
 /// Crate version string.

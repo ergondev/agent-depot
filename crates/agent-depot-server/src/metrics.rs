@@ -1,4 +1,7 @@
-use prometheus::{Encoder, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder};
+use prometheus::{
+    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    TextEncoder,
+};
 
 /// Prometheus / VictoriaMetrics metrics registry for an `agent-depot` node.
 #[derive(Clone)]
@@ -15,6 +18,9 @@ pub struct Metrics {
     ready: IntGauge,
     #[allow(dead_code)]
     build_info: IntGaugeVec,
+    mirror_sync_total: IntCounterVec,
+    mirror_sync_duration_seconds: HistogramVec,
+    mirrors_managed: IntGauge,
 }
 
 impl Metrics {
@@ -109,6 +115,30 @@ impl Metrics {
             .with_label_values(&[node_id, version, sync_mode])
             .set(1);
 
+        let mirror_sync_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_mirror_sync_total",
+                "Total number of git mirror sync operations by org, repo, and result",
+            ),
+            &["org", "repo", "result"],
+        )?;
+        registry.register(Box::new(mirror_sync_total.clone()))?;
+
+        let mirror_sync_duration_seconds = HistogramVec::new(
+            HistogramOpts::new(
+                "agent_depot_mirror_sync_duration_seconds",
+                "Duration of git mirror sync operations in seconds",
+            ),
+            &["org", "repo"],
+        )?;
+        registry.register(Box::new(mirror_sync_duration_seconds.clone()))?;
+
+        let mirrors_managed = IntGauge::new(
+            "agent_depot_mirrors_managed",
+            "Current number of git mirrors managed by this agent-depot node",
+        )?;
+        registry.register(Box::new(mirrors_managed.clone()))?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -121,6 +151,9 @@ impl Metrics {
             icon_sync_total,
             ready,
             build_info,
+            mirror_sync_total,
+            mirror_sync_duration_seconds,
+            mirrors_managed,
         })
     }
 
@@ -142,6 +175,22 @@ impl Metrics {
         self.grpc_requests_total
             .with_label_values(&[method, code])
             .inc();
+    }
+
+    /// Record a mirror sync completion (success or error) and its elapsed duration.
+    pub fn record_mirror_sync(&self, org: &str, repo: &str, success: bool, duration_seconds: f64) {
+        let result = if success { "success" } else { "error" };
+        self.mirror_sync_total
+            .with_label_values(&[org, repo, result])
+            .inc();
+        self.mirror_sync_duration_seconds
+            .with_label_values(&[org, repo])
+            .observe(duration_seconds);
+    }
+
+    /// Update the count of managed git mirrors.
+    pub fn set_mirrors_managed(&self, count: usize) {
+        self.mirrors_managed.set(count as i64);
     }
 
     /// Increment the verified webhook counter.

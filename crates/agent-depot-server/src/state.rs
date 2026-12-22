@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use agent_depot::{Config, IconStore, NodeStatus, ProjectionConfig, VERSION};
+use agent_depot::{Config, IconStore, MirrorManager, NodeStatus, ProjectionConfig, VERSION};
 
 use crate::metrics::Metrics;
 use crate::reconciler::ReconcileQueue;
@@ -22,6 +22,7 @@ struct AppStateInner {
     http_addr: SocketAddr,
     grpc_addr: SocketAddr,
     metrics: Metrics,
+    mirrors: MirrorManager,
     webhooks: WebhookRegistry,
     reconcile_queue: ReconcileQueue,
     icon_store: IconStore,
@@ -55,6 +56,7 @@ impl AppState {
         let sync_mode = config.sync.mode.to_string();
         let metrics = Metrics::new(&config.node.id, VERSION, &sync_mode)?;
         metrics.set_ready(false);
+        let mirrors = MirrorManager::from_storage_config(&config.storage);
 
         let projection = config.storage.icons_projection_dir.clone().map(|dir| {
             ProjectionConfig::new(dir)
@@ -74,6 +76,7 @@ impl AppState {
                 http_addr,
                 grpc_addr,
                 metrics,
+                mirrors,
                 webhooks,
                 reconcile_queue,
                 icon_store,
@@ -100,6 +103,11 @@ impl AppState {
     /// Borrow the Prometheus metrics registry.
     pub fn metrics(&self) -> &Metrics {
         &self.inner.metrics
+    }
+
+    /// Borrow the bare git mirror and `.base` manager.
+    pub fn mirrors(&self) -> &MirrorManager {
+        &self.inner.mirrors
     }
 
     /// Borrow the configured webhook registry.

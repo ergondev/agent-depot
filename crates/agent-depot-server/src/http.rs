@@ -13,6 +13,7 @@ use crate::icons_service::{
     get_icon_manifest_http, get_org_icon_http, get_repo_icon_http, put_org_icon_http,
     put_repo_icon_http, sync_icons_http,
 };
+use crate::mirrors_service;
 use crate::state::AppState;
 use crate::webhooks::{handle_github_webhook, handle_gitlab_webhook};
 
@@ -35,6 +36,7 @@ pub fn router(state: AppState) -> Router {
             get(get_repo_icon_http).put(put_repo_icon_http),
         )
         .route("/v1/sync/icons", post(sync_icons_http))
+        .merge(mirrors_service::routes())
         .route("/webhooks/github", post(handle_github_webhook))
         .route("/webhooks/gitlab", post(handle_gitlab_webhook))
         .layer(middleware::from_fn_with_state(

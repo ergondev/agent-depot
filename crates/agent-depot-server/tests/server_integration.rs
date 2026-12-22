@@ -69,23 +69,36 @@ async fn http_probes_metrics_status_and_grpc_end_to_end() {
     assert_eq!(grpc_status.sync_mode, SyncMode::Standalone);
     assert!(grpc_status.ready);
 
-    // Stubbed RPCs return UNIMPLEMENTED cleanly.
-    let err = grpc
+    // ListMirrors returns an empty list on a fresh storage root; TriggerMirrorSync returns NOT_FOUND for an unknown mirror.
+    let mirrors_resp = grpc
         .list_mirrors(None, None)
         .await
-        .expect_err("ListMirrors should be UNIMPLEMENTED");
-    match err {
-        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::Unimplemented),
-        other => panic!("unexpected error variant: {other:?}"),
-    }
+        .expect("ListMirrors should succeed");
+    assert!(mirrors_resp.mirrors.is_empty());
 
     let repo = RepoId::new("github", "ergondev", "agent-depot").unwrap();
     let err = grpc
         .trigger_mirror_sync(&repo, false)
         .await
-        .expect_err("TriggerMirrorSync should be UNIMPLEMENTED");
+        .expect_err("TriggerMirrorSync should return NOT_FOUND for uninitialized mirror");
     match err {
-        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::Unimplemented),
+        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::NotFound),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+
+    // GetIconManifest returns an empty list on a fresh storage root; GetIconBlob returns NOT_FOUND.
+    let icon_manifest = grpc
+        .get_icon_manifest(None)
+        .await
+        .expect("GetIconManifest should succeed");
+    assert!(icon_manifest.icons.is_empty());
+
+    let err = grpc
+        .get_icon_blob("ergondev/nonexistent")
+        .await
+        .expect_err("GetIconBlob should return NOT_FOUND for missing icon");
+    match err {
+        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::NotFound),
         other => panic!("unexpected error variant: {other:?}"),
     }
 

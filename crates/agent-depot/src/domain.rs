@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -90,10 +91,16 @@ impl fmt::Display for MirrorState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorStatus {
     pub repo: RepoId,
+    pub org: String,
+    pub repo_name: String,
     pub state: MirrorState,
+    pub default_branch: Option<String>,
+    pub head_sha: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub size_bytes: u64,
+    pub bare_path: PathBuf,
+    pub base_path: PathBuf,
 }
 
 /// Metadata for a stored icon asset.
