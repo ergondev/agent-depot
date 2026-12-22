@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use agent_depot::{Config, IconStore, MirrorManager, NodeStatus, ProjectionConfig, VERSION};
+use agent_depot::{
+    CargoSparseCache, Config, IconStore, MirrorManager, NodeStatus, ProjectionConfig, VERSION,
+};
 
 use crate::metrics::Metrics;
 use crate::reconciler::ReconcileQueue;
@@ -23,6 +25,7 @@ struct AppStateInner {
     grpc_addr: SocketAddr,
     metrics: Metrics,
     mirrors: MirrorManager,
+    cargo_cache: CargoSparseCache,
     webhooks: WebhookRegistry,
     reconcile_queue: ReconcileQueue,
     icon_store: IconStore,
@@ -57,6 +60,12 @@ impl AppState {
         let metrics = Metrics::new(&config.node.id, VERSION, &sync_mode)?;
         metrics.set_ready(false);
         let mirrors = MirrorManager::from_storage_config(&config.storage);
+        let cargo_cache = CargoSparseCache::new(
+            &config.storage.cache_dir,
+            config.cache.cargo.upstream_index_url.clone(),
+            config.cache.cargo.upstream_download_url.clone(),
+            config.cache.max_bytes,
+        );
 
         let projection = config.storage.icons_projection_dir.clone().map(|dir| {
             ProjectionConfig::new(dir)
@@ -77,6 +86,7 @@ impl AppState {
                 grpc_addr,
                 metrics,
                 mirrors,
+                cargo_cache,
                 webhooks,
                 reconcile_queue,
                 icon_store,
@@ -108,6 +118,11 @@ impl AppState {
     /// Borrow the bare git mirror and `.base` manager.
     pub fn mirrors(&self) -> &MirrorManager {
         &self.inner.mirrors
+    }
+
+    /// Borrow the Cargo sparse registry pull-through cache.
+    pub fn cargo_cache(&self) -> &CargoSparseCache {
+        &self.inner.cargo_cache
     }
 
     /// Borrow the configured webhook registry.
