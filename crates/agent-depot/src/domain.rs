@@ -120,6 +120,8 @@ pub struct CacheEntry {
     pub key: String,
     pub digest: String,
     pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
     pub size_bytes: u64,
     pub created_at: DateTime<Utc>,
     pub last_accessed_at: DateTime<Utc>,
