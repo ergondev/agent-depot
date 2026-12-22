@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          filter: blob:none
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            git fetch --no-tags --filter=blob:none origin "$BASE" "$HEAD"
+            CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+          else
+            BEFORE="${{ github.event.before }}"
+            if [[ -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+              git fetch --no-tags --filter=blob:none origin "$BEFORE"
+              CHANGED=$(git diff --name-only "$BEFORE" HEAD)
+            else
+              CHANGED=$(git ls-files)
+            fi
+          fi
+
+          RUST_CHANGED="false"
+          while IFS= read -r path; do
+            case "$path" in
+              Cargo.toml|Cargo.lock|crates/*|.github/workflows/ci.yml)
+                RUST_CHANGED="true"
+                break
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "rust=$RUST_CHANGED" >> "$GITHUB_OUTPUT"
+
+  rust:
+    name: Rust fmt, clippy, and test
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+  ci-gate:
+    name: CI gate
+    needs: [changes, rust]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ needs.changes.result }}" != "success" ]]; then
+            echo "changes job did not succeed: ${{ needs.changes.result }}"
+            exit 1
+          fi
+          if [[ "${{ needs.rust.result }}" != "success" && "${{ needs.rust.result }}" != "skipped" ]]; then
+            echo "rust job failed: ${{ needs.rust.result }}"
+            exit 1
+          fi
+          echo "CI gate passed (rust=${{ needs.rust.result }})"

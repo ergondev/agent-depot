@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package agent_depot.v1;
+
+service DepotService {
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  rpc ListMirrors(ListMirrorsRequest) returns (ListMirrorsResponse);
+  rpc TriggerMirrorSync(TriggerMirrorSyncRequest) returns (TriggerMirrorSyncResponse);
+  rpc GetIconManifest(GetIconManifestRequest) returns (GetIconManifestResponse);
+  rpc GetIconBlob(GetIconBlobRequest) returns (GetIconBlobResponse);
+  rpc SyncPeers(SyncPeersRequest) returns (SyncPeersResponse);
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  string node_id = 1;
+  string version = 2;
+  string sync_mode = 3;
+  bool ready = 4;
+  uint64 uptime_seconds = 5;
+  string http_addr = 6;
+  string grpc_addr = 7;
+}
+
+message RepoId {
+  string forge = 1;
+  string owner = 2;
+  string name = 3;
+}
+
+message MirrorStatus {
+  RepoId repo = 1;
+  string state = 2;
+  string last_synced_at = 3;
+  string last_error = 4;
+  uint64 size_bytes = 5;
+}
+
+message ListMirrorsRequest {
+  string forge_filter = 1;
+  string owner_filter = 2;
+}
+
+message ListMirrorsResponse {
+  repeated MirrorStatus mirrors = 1;
+}
+
+message TriggerMirrorSyncRequest {
+  RepoId repo = 1;
+  bool force = 2;
+}
+
+message TriggerMirrorSyncResponse {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message IconAsset {
+  string id = 1;
+  string content_type = 2;
+  string sha256 = 3;
+  uint64 size_bytes = 4;
+  string updated_at = 5;
+}
+
+message GetIconManifestRequest {
+  string prefix = 1;
+}
+
+message GetIconManifestResponse {
+  repeated IconAsset icons = 1;
+}
+
+message GetIconBlobRequest {
+  string id = 1;
+}
+
+message GetIconBlobResponse {
+  IconAsset metadata = 1;
+  bytes data = 2;
+}
+
+message PeerInfo {
+  string node_id = 1;
+  string endpoint = 2;
+  string state = 3;
+  string last_seen_at = 4;
+}
+
+message SyncPeersRequest {
+  repeated string peer_ids = 1;
+  bool full_resync = 2;
+}
+
+message SyncPeersResponse {
+  repeated PeerInfo peers = 1;
+  bool accepted = 2;
+}

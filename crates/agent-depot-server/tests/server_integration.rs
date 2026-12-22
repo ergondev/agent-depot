@@ -1,0 +1,114 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use agent_depot::{Config, DepotClient, DepotError, RepoId, SyncMode, VERSION};
+use agent_depot_server::DepotServer;
+use tokio::sync::oneshot;
+
+fn ephemeral_config(node_id: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.node.id = node_id.to_string();
+    cfg.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg
+}
+
+#[tokio::test]
+async fn http_probes_metrics_status_and_grpc_end_to_end() {
+    let server = DepotServer::bind(ephemeral_config("test-node-1"))
+        .await
+        .expect("bind server");
+
+    // Readiness must start false before serving begins.
+    assert!(!server.state().is_ready());
+
+    let http_url = format!("http://{}", server.http_addr());
+    let grpc_url = format!("http://{}", server.grpc_addr());
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let state_handle = server.state().clone();
+
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    // Wait briefly for serve_with_shutdown to flip readiness to true.
+    tokio::task::yield_now().await;
+
+    let mut client = DepotClient::connect(&http_url, &grpc_url)
+        .await
+        .expect("connect client");
+
+    let http = client.http().expect("http client configured");
+
+    let health = http.healthz().await.expect("GET /healthz");
+    assert_eq!(health.status, "ok");
+
+    assert!(http.readyz().await.expect("GET /readyz"));
+
+    // Flip readiness to false and confirm /readyz returns 503.
+    state_handle.set_ready(false);
+    assert!(!http.readyz().await.expect("GET /readyz while not ready"));
+    state_handle.set_ready(true);
+    assert!(http.readyz().await.expect("GET /readyz after recovery"));
+
+    let http_status = http.status().await.expect("GET /v1/status");
+    assert_eq!(http_status.node_id, "test-node-1");
+    assert_eq!(http_status.version, VERSION);
+    assert_eq!(http_status.sync_mode, SyncMode::Standalone);
+    assert!(http_status.ready);
+
+    // gRPC GetStatus
+    let grpc = client.grpc_mut().expect("grpc client configured");
+    let grpc_status = grpc.get_status().await.expect("gRPC GetStatus");
+    assert_eq!(grpc_status.node_id, "test-node-1");
+    assert_eq!(grpc_status.version, VERSION);
+    assert_eq!(grpc_status.sync_mode, SyncMode::Standalone);
+    assert!(grpc_status.ready);
+
+    // Stubbed RPCs return UNIMPLEMENTED cleanly.
+    let err = grpc
+        .list_mirrors(None, None)
+        .await
+        .expect_err("ListMirrors should be UNIMPLEMENTED");
+    match err {
+        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::Unimplemented),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+
+    let repo = RepoId::new("github", "ergondev", "agent-depot").unwrap();
+    let err = grpc
+        .trigger_mirror_sync(&repo, false)
+        .await
+        .expect_err("TriggerMirrorSync should be UNIMPLEMENTED");
+    match err {
+        DepotError::GrpcStatus(status) => assert_eq!(status.code(), tonic::Code::Unimplemented),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+
+    // Check Prometheus metrics output after HTTP + gRPC traffic.
+    let metrics_text = client
+        .http()
+        .unwrap()
+        .metrics()
+        .await
+        .expect("GET /metrics");
+    assert!(metrics_text.contains("agent_depot_ready 1"));
+    assert!(metrics_text.contains("agent_depot_build_info{"));
+    assert!(metrics_text.contains("agent_depot_http_requests_total{"));
+    assert!(metrics_text.contains("agent_depot_grpc_requests_total{"));
+
+    // Trigger clean graceful shutdown drain.
+    shutdown_tx.send(()).expect("send shutdown");
+    let server_res = server_task.await.expect("join server task");
+    assert!(
+        server_res.is_ok(),
+        "server exited with error: {server_res:?}"
+    );
+
+    // Readiness must be false once shutdown is triggered.
+    assert!(!state_handle.is_ready());
+}

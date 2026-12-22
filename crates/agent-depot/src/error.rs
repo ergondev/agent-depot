@@ -1,0 +1,66 @@
+use thiserror::Error;
+
+/// Unified error type for `agent-depot`.
+#[derive(Debug, Error)]
+pub enum DepotError {
+    /// Configuration loading or validation failure.
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    /// Invalid repository identifier string.
+    #[error("invalid repository identifier '{0}': expected '<forge>/<owner>/<name>'")]
+    InvalidRepoId(String),
+
+    /// Requested resource does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Forge integration error (webhook verification, parsing, or API call).
+    #[error("forge error: {0}")]
+    Forge(String),
+
+    /// Cache backend error.
+    #[error("cache error: {0}")]
+    Cache(String),
+
+    /// Underlying I/O error.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// TOML deserialization error.
+    #[error("toml parse error: {0}")]
+    Toml(#[from] toml::de::Error),
+
+    /// JSON serialization or deserialization error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// gRPC transport error.
+    #[error("grpc transport error: {0}")]
+    Transport(#[from] tonic::transport::Error),
+
+    /// gRPC RPC status error.
+    #[error("grpc status error: {0}")]
+    GrpcStatus(Box<tonic::Status>),
+
+    /// HTTP client error.
+    #[error("http client error: {0}")]
+    Http(#[from] reqwest::Error),
+
+    /// Unexpected HTTP response status.
+    #[error("unexpected http status {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+
+    /// Internal error.
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl From<tonic::Status> for DepotError {
+    fn from(status: tonic::Status) -> Self {
+        Self::GrpcStatus(Box::new(status))
+    }
+}
+
+/// Convenience result alias using [`DepotError`].
+pub type Result<T> = std::result::Result<T, DepotError>;

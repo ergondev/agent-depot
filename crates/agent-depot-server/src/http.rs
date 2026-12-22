@@ -1,0 +1,100 @@
+use axum::Json;
+use axum::Router;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+
+use agent_depot::ProbeResponse;
+
+use crate::state::AppState;
+
+const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Build the `axum` HTTP router for health probes, metrics, and status endpoints.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/v1/status", get(status))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            record_http_metrics,
+        ))
+        .with_state(state)
+}
+
+async fn record_http_metrics(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let method = request.method().as_str().to_string();
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+
+    let response = next.run(request).await;
+    state
+        .metrics()
+        .record_http_request(&method, &path, response.status().as_u16());
+    response
+}
+
+async fn healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(ProbeResponse {
+            status: "ok".to_string(),
+        }),
+    )
+}
+
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    if state.is_ready() {
+        (
+            StatusCode::OK,
+            Json(ProbeResponse {
+                status: "ready".to_string(),
+            }),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ProbeResponse {
+                status: "not_ready".to_string(),
+            }),
+        )
+    }
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    if !state.config().observability.metrics_enabled {
+        return (StatusCode::NOT_FOUND, "metrics disabled").into_response();
+    }
+
+    match state.metrics().render_text() {
+        Ok(body) => {
+            let mut resp = (StatusCode::OK, body).into_response();
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE),
+            );
+            resp
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to encode metrics: {err}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn status(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.status()))
+}
