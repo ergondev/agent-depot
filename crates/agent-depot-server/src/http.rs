@@ -9,6 +9,7 @@ use axum::routing::get;
 
 use agent_depot::ProbeResponse;
 
+use crate::mirrors_service;
 use crate::state::AppState;
 
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -20,6 +21,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
+        .merge(mirrors_service::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             record_http_metrics,

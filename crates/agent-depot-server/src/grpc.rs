@@ -6,6 +6,7 @@ use agent_depot_proto::v1::{
 };
 use tonic::{Request, Response, Status};
 
+use crate::mirrors_service;
 use crate::state::AppState;
 
 /// gRPC implementation of `agent_depot.v1.DepotService`.
@@ -42,24 +43,22 @@ impl DepotService for DepotGrpcService {
 
     async fn list_mirrors(
         &self,
-        _request: Request<ListMirrorsRequest>,
+        request: Request<ListMirrorsRequest>,
     ) -> Result<Response<ListMirrorsResponse>, Status> {
-        self.state
-            .metrics()
-            .record_grpc_request("ListMirrors", "UNIMPLEMENTED");
-        Err(Status::unimplemented("ListMirrors is not implemented yet"))
+        let resp = mirrors_service::list_mirrors_grpc(&self.state, request.into_inner())
+            .await
+            .map_err(|err| *err)?;
+        Ok(Response::new(resp))
     }
 
     async fn trigger_mirror_sync(
         &self,
-        _request: Request<TriggerMirrorSyncRequest>,
+        request: Request<TriggerMirrorSyncRequest>,
     ) -> Result<Response<TriggerMirrorSyncResponse>, Status> {
-        self.state
-            .metrics()
-            .record_grpc_request("TriggerMirrorSync", "UNIMPLEMENTED");
-        Err(Status::unimplemented(
-            "TriggerMirrorSync is not implemented yet",
-        ))
+        let resp = mirrors_service::trigger_mirror_sync_grpc(&self.state, request.into_inner())
+            .await
+            .map_err(|err| *err)?;
+        Ok(Response::new(resp))
     }
 
     async fn get_icon_manifest(

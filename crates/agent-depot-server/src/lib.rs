@@ -3,6 +3,7 @@
 pub mod grpc;
 pub mod http;
 pub mod metrics;
+pub mod mirrors_service;
 pub mod state;
 
 use std::future::Future;

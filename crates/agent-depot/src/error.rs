@@ -15,6 +15,10 @@ pub enum DepotError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// Mirror management or git execution error.
+    #[error("mirror error: {0}")]
+    Mirror(String),
+
     /// Forge integration error (webhook verification, parsing, or API call).
     #[error("forge error: {0}")]
     Forge(String),

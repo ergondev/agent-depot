@@ -7,6 +7,7 @@ pub mod client;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod mirrors;
 pub mod traits;
 
 pub use client::{DepotClient, DepotGrpcClient, DepotHttpClient, ProbeResponse};
@@ -16,6 +17,7 @@ pub use config::{
 };
 pub use domain::{CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
 pub use error::{DepotError, Result};
+pub use mirrors::{MirrorLayout, MirrorManager};
 pub use traits::{CacheBackend, Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata};
 
 /// Crate version string.
