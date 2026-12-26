@@ -22,6 +22,9 @@ pub struct Config {
     pub forges: Vec<ForgeConfig>,
     pub observability: ObservabilityConfig,
     pub cache: CacheConfig,
+    pub object_store: ObjectStoreConfig,
+    pub backup: BackupConfig,
+    pub lfs: LfsConfig,
 }
 
 /// Node identity settings.
@@ -273,6 +276,113 @@ impl Default for OciCacheConfig {
     }
 }
 
+/// S3-compatible object store configuration with optional local filesystem fallback.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObjectStoreConfig {
+    /// Custom S3 endpoint URL (e.g. `https://s3.example.com`). When `None`, falls back to local filesystem.
+    pub endpoint_url: Option<String>,
+    /// AWS region used for SigV4 signing.
+    pub region: String,
+    /// Target bucket name.
+    pub bucket: String,
+    /// Optional key prefix prepended to all object keys.
+    pub prefix: String,
+    /// Use path-style addressing (`/{bucket}/{key}`) instead of virtual-host addressing.
+    pub path_style: bool,
+    /// Optional access key ID (prefer environment variable injection over config files).
+    pub access_key_id: Option<String>,
+    /// Optional secret access key (prefer environment variable injection over config files).
+    pub secret_access_key: Option<String>,
+    /// Optional environment variable name supplying the access key ID.
+    pub access_key_id_env: Option<String>,
+    /// Optional environment variable name supplying the secret access key.
+    pub secret_access_key_env: Option<String>,
+    /// Optional root directory for the local filesystem fallback store.
+    pub local_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for ObjectStoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStoreConfig")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("path_style", &self.path_style)
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("access_key_id_env", &self.access_key_id_env)
+            .field("secret_access_key_env", &self.secret_access_key_env)
+            .field("local_dir", &self.local_dir)
+            .finish()
+    }
+}
+
+impl Default for ObjectStoreConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: None,
+            region: "us-east-1".to_string(),
+            bucket: "agent-depot".to_string(),
+            prefix: String::new(),
+            path_style: true,
+            access_key_id: None,
+            secret_access_key: None,
+            access_key_id_env: None,
+            secret_access_key_env: None,
+            local_dir: None,
+        }
+    }
+}
+
+/// Scheduled and on-demand git archive backup configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// Enable the background scheduled backup loop.
+    pub enabled: bool,
+    /// Interval between scheduled backups in seconds (0 disables the background timer).
+    pub interval_seconds: u64,
+    /// Default git ref to snapshot when none is specified.
+    pub default_ref: String,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_seconds: 0,
+            default_ref: "HEAD".to_string(),
+        }
+    }
+}
+
+/// Bucket-backed Git LFS Batch API server configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LfsConfig {
+    /// Enable the Git LFS endpoints.
+    pub enabled: bool,
+    /// Optional maximum allowed LFS object size in bytes. `None` means unlimited.
+    pub max_object_bytes: Option<u64>,
+}
+
+impl Default for LfsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_object_bytes: None,
+        }
+    }
+}
+
 impl Config {
     /// Parse a configuration from a TOML string.
     pub fn from_toml_str(contents: &str) -> Result<Self> {
@@ -418,6 +528,89 @@ impl Config {
                 Some(max_bytes.parse::<u64>().map_err(|e| {
                     DepotError::Config(format!(
                         "invalid AGENT_DEPOT_CACHE_MAX_BYTES '{max_bytes}': {e}"
+                    ))
+                })?)
+            };
+        }
+        if let Some(endpoint) = get_var("AGENT_DEPOT_S3_ENDPOINT_URL") {
+            self.object_store.endpoint_url = if endpoint.trim().is_empty() {
+                None
+            } else {
+                Some(endpoint)
+            };
+        }
+        if let Some(region) = get_var("AGENT_DEPOT_S3_REGION")
+            && !region.trim().is_empty()
+        {
+            self.object_store.region = region;
+        }
+        if let Some(bucket) = get_var("AGENT_DEPOT_S3_BUCKET")
+            && !bucket.trim().is_empty()
+        {
+            self.object_store.bucket = bucket;
+        }
+        if let Some(prefix) = get_var("AGENT_DEPOT_S3_PREFIX") {
+            self.object_store.prefix = prefix;
+        }
+        if let Some(path_style) = get_var("AGENT_DEPOT_S3_PATH_STYLE") {
+            self.object_store.path_style = path_style.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_S3_PATH_STYLE '{path_style}': {e}"
+                ))
+            })?;
+        }
+        if let Some(key_id) = get_var("AGENT_DEPOT_S3_ACCESS_KEY_ID") {
+            self.object_store.access_key_id = if key_id.is_empty() {
+                None
+            } else {
+                Some(key_id)
+            };
+        }
+        if let Some(secret) = get_var("AGENT_DEPOT_S3_SECRET_ACCESS_KEY") {
+            self.object_store.secret_access_key = if secret.is_empty() {
+                None
+            } else {
+                Some(secret)
+            };
+        }
+        if let Some(dir) = get_var("AGENT_DEPOT_OBJECT_STORE_LOCAL_DIR") {
+            self.object_store.local_dir = if dir.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(dir))
+            };
+        }
+        if let Some(enabled) = get_var("AGENT_DEPOT_BACKUP_ENABLED") {
+            self.backup.enabled = enabled.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_BACKUP_ENABLED '{enabled}': {e}"
+                ))
+            })?;
+        }
+        if let Some(interval) = get_var("AGENT_DEPOT_BACKUP_INTERVAL_SECONDS") {
+            self.backup.interval_seconds = interval.parse::<u64>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_BACKUP_INTERVAL_SECONDS '{interval}': {e}"
+                ))
+            })?;
+        }
+        if let Some(default_ref) = get_var("AGENT_DEPOT_BACKUP_DEFAULT_REF")
+            && !default_ref.trim().is_empty()
+        {
+            self.backup.default_ref = default_ref;
+        }
+        if let Some(enabled) = get_var("AGENT_DEPOT_LFS_ENABLED") {
+            self.lfs.enabled = enabled.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!("invalid AGENT_DEPOT_LFS_ENABLED '{enabled}': {e}"))
+            })?;
+        }
+        if let Some(max_bytes) = get_var("AGENT_DEPOT_LFS_MAX_OBJECT_BYTES") {
+            self.lfs.max_object_bytes = if max_bytes.trim().is_empty() {
+                None
+            } else {
+                Some(max_bytes.parse::<u64>().map_err(|e| {
+                    DepotError::Config(format!(
+                        "invalid AGENT_DEPOT_LFS_MAX_OBJECT_BYTES '{max_bytes}': {e}"
                     ))
                 })?)
             };

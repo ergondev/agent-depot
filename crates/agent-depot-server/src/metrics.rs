@@ -24,6 +24,9 @@ pub struct Metrics {
     cache_requests_total: IntCounterVec,
     cache_stored_bytes: IntGauge,
     cache_upstream_duration_seconds: HistogramVec,
+    backups_total: IntCounterVec,
+    lfs_requests_total: IntCounterVec,
+    lfs_bytes_total: IntCounterVec,
     worktrees_active: IntGauge,
     worktree_ops_total: IntCounterVec,
 }
@@ -168,6 +171,33 @@ impl Metrics {
         )?;
         registry.register(Box::new(cache_upstream_duration_seconds.clone()))?;
 
+        let backups_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_backups_total",
+                "Total number of git archive backup operations by trigger and result",
+            ),
+            &["trigger", "result"],
+        )?;
+        registry.register(Box::new(backups_total.clone()))?;
+
+        let lfs_requests_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_lfs_requests_total",
+                "Total number of Git LFS requests by operation and result",
+            ),
+            &["operation", "result"],
+        )?;
+        registry.register(Box::new(lfs_requests_total.clone()))?;
+
+        let lfs_bytes_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_lfs_bytes_total",
+                "Total number of Git LFS object bytes transferred by direction",
+            ),
+            &["direction"],
+        )?;
+        registry.register(Box::new(lfs_bytes_total.clone()))?;
+
         let worktrees_active = IntGauge::new(
             "agent_depot_worktrees_active",
             "Current number of active task worktrees managed by this agent-depot node",
@@ -201,6 +231,9 @@ impl Metrics {
             cache_requests_total,
             cache_stored_bytes,
             cache_upstream_duration_seconds,
+            backups_total,
+            lfs_requests_total,
+            lfs_bytes_total,
             worktrees_active,
             worktree_ops_total,
         })
@@ -300,6 +333,27 @@ impl Metrics {
             .observe(duration_seconds);
     }
 
+    /// Increment the git archive backup counter.
+    pub fn record_backup(&self, trigger: &str, result: &str) {
+        self.backups_total
+            .with_label_values(&[trigger, result])
+            .inc();
+    }
+
+    /// Increment the Git LFS request counter.
+    pub fn record_lfs_request(&self, operation: &str, result: &str) {
+        self.lfs_requests_total
+            .with_label_values(&[operation, result])
+            .inc();
+    }
+
+    /// Add transferred Git LFS object bytes for `direction` (`upload` or `download`).
+    pub fn record_lfs_bytes(&self, direction: &str, bytes: u64) {
+        self.lfs_bytes_total
+            .with_label_values(&[direction])
+            .inc_by(bytes);
+    }
+
     /// Update the gauge tracking active task worktrees.
     pub fn set_worktrees_active(&self, count: usize) {
         self.worktrees_active.set(count as i64);
@@ -311,7 +365,6 @@ impl Metrics {
             .with_label_values(&[operation, result])
             .inc();
     }
-
     /// Encode all registered metrics in Prometheus text exposition format.
     pub fn render_text(&self) -> Result<String, prometheus::Error> {
         let encoder = TextEncoder::new();
