@@ -2,6 +2,8 @@
 
 pub mod cargo;
 pub mod disk;
+pub mod npm;
+pub mod oci;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +11,15 @@ pub use cargo::{
     CACHE_BACKEND_CARGO, CargoSparseCache, DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL,
 };
 pub use disk::DiskCacheStore;
+pub use npm::{
+    CACHE_BACKEND_NPM, DEFAULT_NPM_REGISTRY_URL, NpmCache, normalize_package_name,
+    rewrite_packument_tarballs,
+};
+pub use oci::{
+    BearerChallenge, CACHE_BACKEND_OCI, DEFAULT_OCI_REGISTRY_URL, DOCKER_CONTENT_DIGEST_HEADER,
+    DOCKER_DISTRIBUTION_API_VERSION_HEADER, OciCache, OciFetchResponse, parse_bearer_challenge,
+    parse_sha256_digest,
+};
 
 /// Result classification for a pull-through cache lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

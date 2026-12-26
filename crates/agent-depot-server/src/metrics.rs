@@ -145,9 +145,9 @@ impl Metrics {
         let cache_requests_total = IntCounterVec::new(
             Opts::new(
                 "agent_depot_cache_requests_total",
-                "Total number of pull-through cache requests by backend and result",
+                "Total number of pull-through cache requests by ecosystem and result",
             ),
-            &["backend", "result"],
+            &["ecosystem", "result"],
         )?;
         registry.register(Box::new(cache_requests_total.clone()))?;
 
@@ -162,7 +162,7 @@ impl Metrics {
                 "agent_depot_cache_upstream_duration_seconds",
                 "Duration of upstream pull-through cache fetches in seconds",
             ),
-            &["backend"],
+            &["ecosystem"],
         )?;
         registry.register(Box::new(cache_upstream_duration_seconds.clone()))?;
 
@@ -262,9 +262,9 @@ impl Metrics {
     }
 
     /// Increment the pull-through cache request counter.
-    pub fn record_cache_request(&self, backend: &str, result: &str) {
+    pub fn record_cache_request(&self, ecosystem: &str, result: &str) {
         self.cache_requests_total
-            .with_label_values(&[backend, result])
+            .with_label_values(&[ecosystem, result])
             .inc();
     }
 
@@ -275,9 +275,9 @@ impl Metrics {
     }
 
     /// Observe an upstream pull-through cache fetch duration in seconds.
-    pub fn observe_cache_upstream_duration(&self, backend: &str, duration_seconds: f64) {
+    pub fn observe_cache_upstream_duration(&self, ecosystem: &str, duration_seconds: f64) {
         self.cache_upstream_duration_seconds
-            .with_label_values(&[backend])
+            .with_label_values(&[ecosystem])
             .observe(duration_seconds);
     }
 
