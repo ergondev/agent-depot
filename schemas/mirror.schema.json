@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/mirror.schema.json",
+  "title": "MirrorStatus",
+  "type": "object",
+  "required": ["repo", "org", "repo_name", "state", "size_bytes", "bare_path", "base_path"],
+  "properties": {
+    "repo": {
+      "type": "object",
+      "required": ["forge", "owner", "name"],
+      "properties": {
+        "forge": { "type": "string", "minLength": 1 },
+        "owner": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "org": { "type": "string", "minLength": 1 },
+    "repo_name": { "type": "string", "minLength": 1 },
+    "state": { "type": "string", "enum": ["pending", "syncing", "ready", "failed"] },
+    "default_branch": { "type": ["string", "null"] },
+    "head_sha": { "type": ["string", "null"] },
+    "last_synced_at": { "type": ["string", "null"], "format": "date-time" },
+    "last_error": { "type": ["string", "null"] },
+    "size_bytes": { "type": "integer", "minimum": 0 },
+    "bare_path": { "type": "string" },
+    "base_path": { "type": "string" }
+  },
+  "additionalProperties": false
+}

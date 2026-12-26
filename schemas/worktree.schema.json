@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/worktree.schema.json",
+  "title": "WorktreeInfo",
+  "type": "object",
+  "required": ["org", "repo", "task", "path", "branch", "head_sha", "dirty", "age_secs"],
+  "properties": {
+    "org": { "type": "string", "minLength": 1 },
+    "repo": { "type": "string", "minLength": 1 },
+    "task": { "type": "string", "minLength": 1 },
+    "path": { "type": "string", "minLength": 1 },
+    "branch": { "type": "string", "minLength": 1 },
+    "head_sha": { "type": "string", "minLength": 1 },
+    "dirty": { "type": "boolean" },
+    "age_secs": { "type": "integer", "minimum": 0 }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/cache-stats.schema.json",
+  "title": "CacheStats",
+  "type": "object",
+  "required": ["entries", "stored_bytes", "hits", "misses", "revalidated", "stale", "errors"],
+  "properties": {
+    "entries": { "type": "integer", "minimum": 0 },
+    "stored_bytes": { "type": "integer", "minimum": 0 },
+    "hits": { "type": "integer", "minimum": 0 },
+    "misses": { "type": "integer", "minimum": 0 },
+    "revalidated": { "type": "integer", "minimum": 0 },
+    "stale": { "type": "integer", "minimum": 0 },
+    "errors": { "type": "integer", "minimum": 0 }
+  },
+  "additionalProperties": false
+}

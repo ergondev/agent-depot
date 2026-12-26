@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/acl-policy.schema.json",
+  "title": "McpAclPolicy",
+  "type": "object",
+  "required": ["acl_enabled", "tokens"],
+  "properties": {
+    "enabled": { "type": "boolean" },
+    "acl_enabled": { "type": "boolean" },
+    "tokens": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["token", "principal", "role", "allowed_tools", "allowed_repos"],
+        "properties": {
+          "token": { "type": "string", "minLength": 1 },
+          "principal": { "type": "string", "minLength": 1 },
+          "role": { "type": "string", "enum": ["read_only", "write", "admin"] },
+          "allowed_tools": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "allowed_repos": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

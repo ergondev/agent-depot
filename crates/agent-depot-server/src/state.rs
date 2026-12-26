@@ -107,7 +107,8 @@ impl AppState {
             mirrors.clone(),
             object_store.clone(),
             config.backup.default_ref.clone(),
-        );
+        )
+        .with_retention_count(config.backup.retention_count);
         let lfs = LfsStore::new(object_store.clone(), config.lfs.max_object_bytes);
 
         Ok(Self {

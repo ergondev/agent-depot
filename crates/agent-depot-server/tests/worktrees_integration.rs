@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_depot::{
-    Config, CreateWorktreeParams, DepotClient, DepotError, MirrorLayout, MirrorManager, RepoId,
+    Config, CreateWorktreeParams, DepotError, DepotNodeClient, MirrorLayout, MirrorManager, RepoId,
     WorktreeManager,
 };
 use agent_depot_server::DepotServer;
@@ -229,7 +229,7 @@ async fn worktrees_http_grpc_roundtrip_and_metrics() {
         start_test_server(mirrors_dir.clone(), worktrees_dir.clone()).await;
 
     let mut client =
-        DepotClient::connect(format!("http://{http_addr}"), format!("http://{grpc_addr}"))
+        DepotNodeClient::connect(format!("http://{http_addr}"), format!("http://{grpc_addr}"))
             .await
             .expect("connect depot client");
 

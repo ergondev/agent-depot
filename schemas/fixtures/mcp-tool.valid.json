@@ -1,0 +1,4 @@
+{
+  "name": "depot_list_mirrors",
+  "arguments": { "org": "example-org" }
+}

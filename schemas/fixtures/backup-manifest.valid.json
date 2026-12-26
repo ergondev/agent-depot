@@ -1,0 +1,13 @@
+{
+  "org": "example-org",
+  "repo": "demo",
+  "git_ref": "HEAD",
+  "timestamp": "20260101T000000Z",
+  "created_at": "2026-01-01T00:00:00Z",
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "size_bytes": 1024,
+  "archive_key": "archives/example-org/demo/20260101T000000Z-e3b0c442.tar.gz",
+  "manifest_key": "archives/example-org/demo/20260101T000000Z-e3b0c442.manifest.json",
+  "archive_etag": "abc123",
+  "archive_version_id": null
+}

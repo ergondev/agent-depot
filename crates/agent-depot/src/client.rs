@@ -1,22 +1,285 @@
+use std::sync::Arc;
+
 use agent_depot_proto::v1::depot_service_client::DepotServiceClient;
 use agent_depot_proto::v1::{
-    CreateWorktreeRequest, CreateWorktreeResponse, FinishWorktreeRequest, FinishWorktreeResponse,
-    GetIconBlobRequest, GetIconBlobResponse, GetIconManifestRequest, GetIconManifestResponse,
-    GetStatusRequest, GetStatusResponse, ListMirrorsRequest, ListMirrorsResponse,
+    BackupManifestMsg, CreateWorktreeRequest, CreateWorktreeResponse, EvictCacheRequest,
+    FinishWorktreeRequest, FinishWorktreeResponse, GetCacheStatsRequest, GetIconBlobRequest,
+    GetIconBlobResponse, GetIconManifestRequest, GetIconManifestResponse, GetStatusRequest,
+    GetStatusResponse, ListBackupsRequest, ListMirrorsRequest, ListMirrorsResponse,
     ListWorktreesRequest, ListWorktreesResponse, SweepWorktreesRequest, SweepWorktreesResponse,
-    SyncPeersRequest, SyncPeersResponse, TriggerMirrorSyncRequest, TriggerMirrorSyncResponse,
+    SyncPeersRequest, SyncPeersResponse, TriggerBackupRequest, TriggerMirrorSyncRequest,
+    TriggerMirrorSyncResponse,
 };
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tonic::transport::Channel;
 
-use crate::domain::{NodeStatus, RepoId, SyncMode};
+use crate::backup::{BackupManager, BackupManifest};
+use crate::cache::{CacheStats, CargoSparseCache, EvictionReport, NpmCache, OciCache};
+use crate::domain::{IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
 use crate::error::{DepotError, Result};
-use crate::worktrees::{CreateWorktreeParams, FinishWorktreeResult, SweepReport, WorktreeInfo};
+use crate::icons::IconStore;
+use crate::mirrors::MirrorManager;
+use crate::traits::CacheBackend;
+use crate::worktrees::{
+    CreateWorktreeParams, FinishWorktreeResult, SkippedWorktree, SweepReport, SweptWorktree,
+    WorktreeInfo, WorktreeManager,
+};
 
 /// JSON payload returned by `/healthz` and `/readyz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeResponse {
     pub status: String,
+}
+
+/// Parameters for creating or synchronizing a bare git mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorSyncParams {
+    pub forge: Option<String>,
+    pub org: String,
+    pub repo: String,
+    pub upstream_url: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of a mirror synchronization call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorSyncResult {
+    pub accepted: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<MirrorStatus>,
+}
+
+/// Unified async client trait implemented by [`EmbeddedDepotClient`],
+/// [`DepotHttpClient`], and [`DepotGrpcClient`].
+#[async_trait]
+pub trait DepotClient: Send + Sync {
+    /// Query node status.
+    async fn status(&self) -> Result<NodeStatus>;
+
+    /// List managed bare git mirrors, optionally filtered by forge or owner/org.
+    async fn list_mirrors(
+        &self,
+        forge_filter: Option<&str>,
+        owner_filter: Option<&str>,
+    ) -> Result<Vec<MirrorStatus>>;
+
+    /// Create or synchronize a bare git mirror.
+    async fn sync_mirror(&self, params: &MirrorSyncParams) -> Result<MirrorSyncResult>;
+
+    /// Create a managed task worktree.
+    async fn create_worktree(&self, params: &CreateWorktreeParams) -> Result<WorktreeInfo>;
+
+    /// Remove a managed task worktree.
+    async fn finish_worktree(
+        &self,
+        org: &str,
+        repo: &str,
+        task: &str,
+        force: bool,
+    ) -> Result<FinishWorktreeResult>;
+
+    /// List managed task worktrees.
+    async fn list_worktrees(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<WorktreeInfo>>;
+
+    /// Sweep stale clean task worktrees.
+    async fn sweep_worktrees(&self, max_age_secs: u64, dry_run: bool) -> Result<SweepReport>;
+
+    /// List canonical icons stored in the icon hub.
+    async fn list_icons(&self, prefix: Option<&str>) -> Result<Vec<IconAsset>>;
+
+    /// Return combined pull-through cache statistics.
+    async fn cache_stats(&self) -> Result<CacheStats>;
+
+    /// Evict least-recently-used pull-through cache entries.
+    async fn cache_evict(&self, max_bytes: Option<u64>) -> Result<EvictionReport>;
+
+    /// Create and upload a repository archive backup.
+    async fn trigger_backup(
+        &self,
+        forge: Option<&str>,
+        org: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<BackupManifest>;
+
+    /// List stored repository archive backup manifests.
+    async fn list_backups(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<BackupManifest>>;
+}
+
+/// In-process Rust embedding client for `agent-depot` (zero network hop).
+#[derive(Clone)]
+pub struct EmbeddedDepotClient {
+    status_fn: Arc<dyn Fn() -> NodeStatus + Send + Sync>,
+    mirrors: MirrorManager,
+    worktrees: WorktreeManager,
+    icons: IconStore,
+    cargo_cache: CargoSparseCache,
+    npm_cache: NpmCache,
+    oci_cache: OciCache,
+    backups: BackupManager,
+    default_cache_max_bytes: Option<u64>,
+}
+
+impl EmbeddedDepotClient {
+    /// Construct a new in-process [`EmbeddedDepotClient`] wrapping core managers directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        status_fn: Arc<dyn Fn() -> NodeStatus + Send + Sync>,
+        mirrors: MirrorManager,
+        worktrees: WorktreeManager,
+        icons: IconStore,
+        cargo_cache: CargoSparseCache,
+        npm_cache: NpmCache,
+        oci_cache: OciCache,
+        backups: BackupManager,
+        default_cache_max_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            status_fn,
+            mirrors,
+            worktrees,
+            icons,
+            cargo_cache,
+            npm_cache,
+            oci_cache,
+            backups,
+            default_cache_max_bytes,
+        }
+    }
+}
+
+#[async_trait]
+impl DepotClient for EmbeddedDepotClient {
+    async fn status(&self) -> Result<NodeStatus> {
+        Ok((self.status_fn)())
+    }
+
+    async fn list_mirrors(
+        &self,
+        forge_filter: Option<&str>,
+        owner_filter: Option<&str>,
+    ) -> Result<Vec<MirrorStatus>> {
+        let forge_f = forge_filter.map(str::trim).filter(|s| !s.is_empty());
+        let owner_f = owner_filter.map(str::trim).filter(|s| !s.is_empty());
+        let all = self.mirrors.list_mirrors().await?;
+        Ok(all
+            .into_iter()
+            .filter(|m| forge_f.is_none_or(|f| m.repo.forge == f))
+            .filter(|m| owner_f.is_none_or(|o| m.org == o))
+            .collect())
+    }
+
+    async fn sync_mirror(&self, params: &MirrorSyncParams) -> Result<MirrorSyncResult> {
+        let forge = params.forge.as_deref().unwrap_or("git");
+        let repo_id = RepoId::new(forge, &params.org, &params.repo)?;
+        self.mirrors.layout().bare_path_for(&repo_id)?;
+        let status = match params.upstream_url.as_deref() {
+            Some(url) if !url.trim().is_empty() => self.mirrors.sync_repo(&repo_id, url).await?,
+            _ => self.mirrors.sync_existing_repo(&repo_id).await?,
+        };
+        let head = status.head_sha.as_deref().unwrap_or("unborn");
+        Ok(MirrorSyncResult {
+            accepted: true,
+            message: format!("synced {repo_id} at {head}"),
+            status: Some(status),
+        })
+    }
+
+    async fn create_worktree(&self, params: &CreateWorktreeParams) -> Result<WorktreeInfo> {
+        self.worktrees
+            .create_worktree(
+                &params.org,
+                &params.repo,
+                &params.task,
+                &params.branch,
+                &params.base_ref,
+            )
+            .await
+    }
+
+    async fn finish_worktree(
+        &self,
+        org: &str,
+        repo: &str,
+        task: &str,
+        force: bool,
+    ) -> Result<FinishWorktreeResult> {
+        self.worktrees
+            .finish_worktree(org, repo, task, force)
+            .await?;
+        Ok(FinishWorktreeResult {
+            removed: true,
+            message: format!("removed worktree '{org}/{task}/{repo}'"),
+        })
+    }
+
+    async fn list_worktrees(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<WorktreeInfo>> {
+        self.worktrees.list_worktrees(org_filter, repo_filter).await
+    }
+
+    async fn sweep_worktrees(&self, max_age_secs: u64, dry_run: bool) -> Result<SweepReport> {
+        self.worktrees.sweep_worktrees(max_age_secs, dry_run).await
+    }
+
+    async fn list_icons(&self, prefix: Option<&str>) -> Result<Vec<IconAsset>> {
+        let manifest = self.icons.manifest(prefix)?;
+        Ok(manifest.icons)
+    }
+
+    async fn cache_stats(&self) -> Result<CacheStats> {
+        let cargo = self.cargo_cache.stats().await?;
+        let npm = self.npm_cache.stats().await?;
+        let oci = self.oci_cache.stats().await?;
+        Ok(CacheStats {
+            entries: cargo.entries,
+            stored_bytes: cargo.stored_bytes,
+            hits: cargo.hits + npm.hits + oci.hits,
+            misses: cargo.misses + npm.misses + oci.misses,
+            revalidated: cargo.revalidated + npm.revalidated + oci.revalidated,
+            stale: cargo.stale + npm.stale + oci.stale,
+            errors: cargo.errors + npm.errors + oci.errors,
+        })
+    }
+
+    async fn cache_evict(&self, max_bytes: Option<u64>) -> Result<EvictionReport> {
+        let limit = max_bytes.or(self.default_cache_max_bytes);
+        self.cargo_cache.store().evict_lru(limit).await
+    }
+
+    async fn trigger_backup(
+        &self,
+        forge: Option<&str>,
+        org: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<BackupManifest> {
+        let repo_id = RepoId::new(forge.unwrap_or("git"), org, repo)?;
+        self.backups.backup_repo(&repo_id, git_ref).await
+    }
+
+    async fn list_backups(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<BackupManifest>> {
+        self.backups.list_backups(org_filter, repo_filter).await
+    }
 }
 
 /// Typed async HTTP client for an `agent-depot` node.
@@ -115,6 +378,265 @@ impl DepotHttpClient {
             });
         }
         Ok(resp.json().await?)
+    }
+
+    /// Query `GET /v1/mirrors`.
+    pub async fn list_mirrors(
+        &self,
+        forge_filter: Option<&str>,
+        owner_filter: Option<&str>,
+    ) -> Result<Vec<MirrorStatus>> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/mirrors", self.base_url))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            mirrors: Vec<MirrorStatus>,
+        }
+        let forge_f = forge_filter.map(str::trim).filter(|s| !s.is_empty());
+        let owner_f = owner_filter.map(str::trim).filter(|s| !s.is_empty());
+        Ok(resp
+            .json::<Envelope>()
+            .await?
+            .mirrors
+            .into_iter()
+            .filter(|m| forge_f.is_none_or(|f| m.repo.forge == f))
+            .filter(|m| owner_f.is_none_or(|o| m.org == o))
+            .collect())
+    }
+
+    /// Call `POST /v1/mirrors/{org}/{repo}/sync`.
+    pub async fn sync_mirror(&self, params: &MirrorSyncParams) -> Result<MirrorSyncResult> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            upstream_url: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            forge: Option<&'a str>,
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/v1/mirrors/{}/{}/sync",
+                self.base_url, params.org, params.repo
+            ))
+            .json(&Body {
+                upstream_url: params.upstream_url.as_deref(),
+                forge: params.forge.as_deref(),
+            })
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let mirror_status: MirrorStatus = resp.json().await?;
+        let head = mirror_status.head_sha.as_deref().unwrap_or("unborn");
+        Ok(MirrorSyncResult {
+            accepted: true,
+            message: format!("synced {} at {head}", mirror_status.repo),
+            status: Some(mirror_status),
+        })
+    }
+
+    /// Query `GET /v1/icons/manifest`.
+    pub async fn list_icons(&self, prefix: Option<&str>) -> Result<Vec<IconAsset>> {
+        let mut req = self
+            .http
+            .get(format!("{}/v1/icons/manifest", self.base_url));
+        if let Some(p) = prefix.filter(|s| !s.is_empty()) {
+            req = req.query(&[("prefix", p)]);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            icons: Vec<IconAsset>,
+        }
+        Ok(resp.json::<Envelope>().await?.icons)
+    }
+
+    /// Query `POST /v1/sync/icons`.
+    pub async fn sync_icons(
+        &self,
+        peers: &[String],
+        full_resync: bool,
+    ) -> Result<serde_json::Value> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            peer_ids: &'a [String],
+            full_resync: bool,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/v1/sync/icons", self.base_url))
+            .json(&Body {
+                peer_ids: peers,
+                full_resync,
+            })
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Query `GET /v1/cache/stats`.
+    pub async fn cache_stats(&self) -> Result<CacheStats> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/cache/stats", self.base_url))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `POST /v1/cache/evict`.
+    pub async fn cache_evict(&self, max_bytes: Option<u64>) -> Result<EvictionReport> {
+        #[derive(Serialize)]
+        struct Body {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_bytes: Option<u64>,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/v1/cache/evict", self.base_url))
+            .json(&Body { max_bytes })
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `POST /v1/backups/{org}/{repo}`.
+    pub async fn trigger_backup(
+        &self,
+        forge: Option<&str>,
+        org: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<BackupManifest> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+            git_ref: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            forge: Option<&'a str>,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/v1/backups/{org}/{repo}", self.base_url))
+            .json(&Body { git_ref, forge })
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `GET /v1/backups` or `GET /v1/backups/{org}/{repo}`.
+    pub async fn list_backups(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<BackupManifest>> {
+        let url = match (
+            org_filter.filter(|s| !s.is_empty()),
+            repo_filter.filter(|s| !s.is_empty()),
+        ) {
+            (Some(o), Some(r)) => format!("{}/v1/backups/{o}/{r}", self.base_url),
+            _ => format!("{}/v1/backups", self.base_url),
+        };
+        let resp = self.http.get(url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            backups: Vec<BackupManifest>,
+        }
+        let org_f = org_filter.map(str::trim).filter(|s| !s.is_empty());
+        let repo_f = repo_filter.map(str::trim).filter(|s| !s.is_empty());
+        Ok(resp
+            .json::<Envelope>()
+            .await?
+            .backups
+            .into_iter()
+            .filter(|b| org_f.is_none_or(|o| b.org == o))
+            .filter(|b| repo_f.is_none_or(|r| b.repo == r))
+            .collect())
+    }
+
+    /// Call `POST /lfs/{org}/{repo}/objects/verify`.
+    pub async fn lfs_verify(&self, org: &str, repo: &str, oid: &str, size: u64) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/lfs/{org}/{repo}/objects/verify", self.base_url))
+            .json(&serde_json::json!({ "oid": oid, "size": size }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(())
     }
 
     /// Query `GET /v1/worktrees`.
@@ -217,6 +739,81 @@ impl DepotHttpClient {
             });
         }
         Ok(resp.json().await?)
+    }
+}
+
+#[async_trait]
+impl DepotClient for DepotHttpClient {
+    async fn status(&self) -> Result<NodeStatus> {
+        self.status().await
+    }
+
+    async fn list_mirrors(
+        &self,
+        forge_filter: Option<&str>,
+        owner_filter: Option<&str>,
+    ) -> Result<Vec<MirrorStatus>> {
+        self.list_mirrors(forge_filter, owner_filter).await
+    }
+
+    async fn sync_mirror(&self, params: &MirrorSyncParams) -> Result<MirrorSyncResult> {
+        self.sync_mirror(params).await
+    }
+
+    async fn create_worktree(&self, params: &CreateWorktreeParams) -> Result<WorktreeInfo> {
+        self.create_worktree(params).await
+    }
+
+    async fn finish_worktree(
+        &self,
+        org: &str,
+        repo: &str,
+        task: &str,
+        force: bool,
+    ) -> Result<FinishWorktreeResult> {
+        self.finish_worktree(org, task, repo, force).await
+    }
+
+    async fn list_worktrees(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<WorktreeInfo>> {
+        self.list_worktrees(org_filter, repo_filter).await
+    }
+
+    async fn sweep_worktrees(&self, max_age_secs: u64, dry_run: bool) -> Result<SweepReport> {
+        self.sweep_worktrees(max_age_secs, dry_run).await
+    }
+
+    async fn list_icons(&self, prefix: Option<&str>) -> Result<Vec<IconAsset>> {
+        self.list_icons(prefix).await
+    }
+
+    async fn cache_stats(&self) -> Result<CacheStats> {
+        self.cache_stats().await
+    }
+
+    async fn cache_evict(&self, max_bytes: Option<u64>) -> Result<EvictionReport> {
+        self.cache_evict(max_bytes).await
+    }
+
+    async fn trigger_backup(
+        &self,
+        forge: Option<&str>,
+        org: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<BackupManifest> {
+        self.trigger_backup(forge, org, repo, git_ref).await
+    }
+
+    async fn list_backups(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<BackupManifest>> {
+        self.list_backups(org_filter, repo_filter).await
     }
 }
 
@@ -405,16 +1002,346 @@ impl DepotGrpcClient {
             .into_inner();
         Ok(resp)
     }
+
+    /// Call `DepotService::GetCacheStats`.
+    pub async fn get_cache_stats(&mut self) -> Result<CacheStats> {
+        let resp = self
+            .inner
+            .get_cache_stats(GetCacheStatsRequest {})
+            .await?
+            .into_inner();
+        Ok(CacheStats {
+            entries: resp.entries,
+            stored_bytes: resp.stored_bytes,
+            hits: resp.hits,
+            misses: resp.misses,
+            revalidated: resp.revalidated,
+            stale: resp.stale,
+            errors: resp.errors,
+        })
+    }
+
+    /// Call `DepotService::EvictCache`.
+    pub async fn evict_cache(&mut self, max_bytes: Option<u64>) -> Result<EvictionReport> {
+        let resp = self
+            .inner
+            .evict_cache(EvictCacheRequest {
+                has_max_bytes: max_bytes.is_some(),
+                max_bytes: max_bytes.unwrap_or(0),
+            })
+            .await?
+            .into_inner();
+        Ok(EvictionReport {
+            evicted_entries: resp.evicted_entries,
+            freed_bytes: resp.evicted_bytes,
+            remaining_entries: resp.remaining_entries,
+            remaining_bytes: resp.remaining_bytes,
+        })
+    }
+
+    /// Call `DepotService::TriggerBackup`.
+    pub async fn trigger_backup(
+        &mut self,
+        forge: Option<String>,
+        org: impl Into<String>,
+        repo: impl Into<String>,
+        git_ref: Option<String>,
+    ) -> Result<BackupManifest> {
+        let resp = self
+            .inner
+            .trigger_backup(TriggerBackupRequest {
+                forge: forge.unwrap_or_default(),
+                org: org.into(),
+                repo: repo.into(),
+                git_ref: git_ref.unwrap_or_default(),
+            })
+            .await?
+            .into_inner();
+        let msg = resp
+            .manifest
+            .ok_or_else(|| DepotError::Internal("TriggerBackup returned empty manifest".into()))?;
+        Ok(backup_manifest_from_proto(msg))
+    }
+
+    /// Call `DepotService::ListBackups`.
+    pub async fn list_backups(
+        &mut self,
+        org_filter: Option<String>,
+        repo_filter: Option<String>,
+    ) -> Result<Vec<BackupManifest>> {
+        let resp = self
+            .inner
+            .list_backups(ListBackupsRequest {
+                org_filter: org_filter.unwrap_or_default(),
+                repo_filter: repo_filter.unwrap_or_default(),
+            })
+            .await?
+            .into_inner();
+        Ok(resp
+            .backups
+            .into_iter()
+            .map(backup_manifest_from_proto)
+            .collect())
+    }
+}
+
+#[async_trait]
+impl DepotClient for DepotGrpcClient {
+    async fn status(&self) -> Result<NodeStatus> {
+        let mut this = self.clone();
+        this.get_status().await
+    }
+
+    async fn list_mirrors(
+        &self,
+        forge_filter: Option<&str>,
+        owner_filter: Option<&str>,
+    ) -> Result<Vec<MirrorStatus>> {
+        let mut this = self.clone();
+        let resp = DepotGrpcClient::list_mirrors(
+            &mut this,
+            forge_filter.map(ToOwned::to_owned),
+            owner_filter.map(ToOwned::to_owned),
+        )
+        .await?;
+        Ok(resp
+            .mirrors
+            .into_iter()
+            .filter_map(|m| {
+                let r = m.repo?;
+                let state = match m.state.as_str() {
+                    "syncing" => MirrorState::Syncing,
+                    "ready" => MirrorState::Ready,
+                    "failed" => MirrorState::Failed,
+                    _ => MirrorState::Pending,
+                };
+                let last_synced_at = if m.last_synced_at.is_empty() {
+                    None
+                } else {
+                    DateTime::parse_from_rfc3339(&m.last_synced_at)
+                        .ok()
+                        .map(|d| d.with_timezone(&Utc))
+                };
+                Some(MirrorStatus {
+                    repo: RepoId {
+                        forge: r.forge,
+                        owner: r.owner.clone(),
+                        name: r.name.clone(),
+                    },
+                    org: r.owner,
+                    repo_name: r.name,
+                    state,
+                    default_branch: None,
+                    head_sha: None,
+                    last_synced_at,
+                    last_error: if m.last_error.is_empty() {
+                        None
+                    } else {
+                        Some(m.last_error)
+                    },
+                    size_bytes: m.size_bytes,
+                    bare_path: Default::default(),
+                    base_path: Default::default(),
+                })
+            })
+            .collect())
+    }
+
+    async fn sync_mirror(&self, params: &MirrorSyncParams) -> Result<MirrorSyncResult> {
+        let mut this = self.clone();
+        let repo_id = RepoId::new(
+            params.forge.as_deref().unwrap_or("git"),
+            &params.org,
+            &params.repo,
+        )?;
+        let resp = this.trigger_mirror_sync(&repo_id, params.force).await?;
+        Ok(MirrorSyncResult {
+            accepted: resp.accepted,
+            message: resp.message,
+            status: None,
+        })
+    }
+
+    async fn create_worktree(&self, params: &CreateWorktreeParams) -> Result<WorktreeInfo> {
+        let mut this = self.clone();
+        let resp = DepotGrpcClient::create_worktree(&mut this, params).await?;
+        let wt = resp
+            .worktree
+            .ok_or_else(|| DepotError::Internal("CreateWorktree returned empty worktree".into()))?;
+        Ok(worktree_from_proto(wt))
+    }
+
+    async fn finish_worktree(
+        &self,
+        org: &str,
+        repo: &str,
+        task: &str,
+        force: bool,
+    ) -> Result<FinishWorktreeResult> {
+        let mut this = self.clone();
+        let resp = DepotGrpcClient::finish_worktree(&mut this, org, repo, task, force).await?;
+        Ok(FinishWorktreeResult {
+            removed: resp.removed,
+            message: resp.message,
+        })
+    }
+
+    async fn list_worktrees(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<WorktreeInfo>> {
+        let mut this = self.clone();
+        let resp = DepotGrpcClient::list_worktrees(
+            &mut this,
+            org_filter.map(ToOwned::to_owned),
+            repo_filter.map(ToOwned::to_owned),
+        )
+        .await?;
+        Ok(resp
+            .worktrees
+            .into_iter()
+            .map(worktree_from_proto)
+            .collect())
+    }
+
+    async fn sweep_worktrees(&self, max_age_secs: u64, dry_run: bool) -> Result<SweepReport> {
+        let mut this = self.clone();
+        let resp = DepotGrpcClient::sweep_worktrees(&mut this, max_age_secs, dry_run).await?;
+        Ok(SweepReport {
+            dry_run: resp.dry_run,
+            swept: resp
+                .swept
+                .into_iter()
+                .map(|s| SweptWorktree {
+                    org: s.org,
+                    repo: s.repo,
+                    task: s.task,
+                    path: s.path.into(),
+                    reason: s.reason,
+                })
+                .collect(),
+            skipped: resp
+                .skipped
+                .into_iter()
+                .map(|s| SkippedWorktree {
+                    org: s.org,
+                    repo: s.repo,
+                    task: s.task,
+                    path: s.path.into(),
+                    reason: s.reason,
+                })
+                .collect(),
+        })
+    }
+
+    async fn list_icons(&self, prefix: Option<&str>) -> Result<Vec<IconAsset>> {
+        let mut this = self.clone();
+        let resp = this
+            .get_icon_manifest(prefix.map(ToOwned::to_owned))
+            .await?;
+        Ok(resp
+            .icons
+            .into_iter()
+            .map(|a| IconAsset {
+                id: a.id,
+                content_type: a.content_type,
+                sha256: a.sha256,
+                size_bytes: a.size_bytes,
+                updated_at: DateTime::parse_from_rfc3339(&a.updated_at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+            .collect())
+    }
+
+    async fn cache_stats(&self) -> Result<CacheStats> {
+        let mut this = self.clone();
+        this.get_cache_stats().await
+    }
+
+    async fn cache_evict(&self, max_bytes: Option<u64>) -> Result<EvictionReport> {
+        let mut this = self.clone();
+        this.evict_cache(max_bytes).await
+    }
+
+    async fn trigger_backup(
+        &self,
+        forge: Option<&str>,
+        org: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<BackupManifest> {
+        let mut this = self.clone();
+        DepotGrpcClient::trigger_backup(
+            &mut this,
+            forge.map(ToOwned::to_owned),
+            org,
+            repo,
+            git_ref.map(ToOwned::to_owned),
+        )
+        .await
+    }
+
+    async fn list_backups(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<BackupManifest>> {
+        let mut this = self.clone();
+        DepotGrpcClient::list_backups(
+            &mut this,
+            org_filter.map(ToOwned::to_owned),
+            repo_filter.map(ToOwned::to_owned),
+        )
+        .await
+    }
+}
+
+fn worktree_from_proto(wt: agent_depot_proto::v1::WorktreeInfo) -> WorktreeInfo {
+    WorktreeInfo {
+        org: wt.org,
+        repo: wt.repo,
+        task: wt.task,
+        path: wt.path.into(),
+        branch: wt.branch,
+        head_sha: wt.head_sha,
+        dirty: wt.dirty,
+        age_secs: wt.age_secs,
+    }
+}
+
+fn backup_manifest_from_proto(m: BackupManifestMsg) -> BackupManifest {
+    let created_at = DateTime::parse_from_rfc3339(&m.created_at)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    BackupManifest {
+        org: m.org,
+        repo: m.repo,
+        git_ref: m.git_ref,
+        timestamp: m.timestamp,
+        created_at,
+        sha256: m.sha256,
+        size_bytes: m.size_bytes,
+        archive_key: m.archive_key,
+        manifest_key: m.manifest_key,
+        archive_etag: m.archive_etag,
+        archive_version_id: if m.archive_version_id.is_empty() {
+            None
+        } else {
+            Some(m.archive_version_id)
+        },
+    }
 }
 
 /// Combined typed client supporting both HTTP and gRPC endpoints of an `agent-depot` node.
 #[derive(Debug, Clone)]
-pub struct DepotClient {
+pub struct DepotNodeClient {
     http: Option<DepotHttpClient>,
     grpc: Option<DepotGrpcClient>,
 }
 
-impl DepotClient {
+impl DepotNodeClient {
     /// Create a client configured with an HTTP endpoint.
     pub fn from_http(http_base_url: impl Into<String>) -> Self {
         Self {

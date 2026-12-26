@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/backup-manifest.schema.json",
+  "title": "BackupManifest",
+  "type": "object",
+  "required": [
+    "org",
+    "repo",
+    "git_ref",
+    "timestamp",
+    "created_at",
+    "sha256",
+    "size_bytes",
+    "archive_key",
+    "manifest_key",
+    "archive_etag"
+  ],
+  "properties": {
+    "org": { "type": "string", "minLength": 1 },
+    "repo": { "type": "string", "minLength": 1 },
+    "git_ref": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "string", "minLength": 1 },
+    "created_at": { "type": "string", "format": "date-time" },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+    "size_bytes": { "type": "integer", "minimum": 0 },
+    "archive_key": { "type": "string", "minLength": 1 },
+    "manifest_key": { "type": "string", "minLength": 1 },
+    "archive_etag": { "type": "string", "minLength": 1 },
+    "archive_version_id": { "type": ["string", "null"] }
+  },
+  "additionalProperties": false
+}

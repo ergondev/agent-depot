@@ -24,7 +24,9 @@ pub fn routes() -> Router<AppState> {
         .route("/lfs/{org}/{repo}/objects/verify", post(verify_http))
         .route(
             "/lfs/{org}/{repo}/objects/{oid}",
-            get(get_object_http).put(put_object_http),
+            get(get_object_http)
+                .head(head_object_http)
+                .put(put_object_http),
         )
 }
 
@@ -151,6 +153,46 @@ async fn get_object_http(
         }
         Err(err) => {
             state.metrics().record_lfs_request("download", "error");
+            depot_error_to_lfs(err)
+        }
+    }
+}
+
+async fn head_object_http(
+    State(state): State<AppState>,
+    Path((org, repo, oid)): Path<(String, String, String)>,
+) -> Response {
+    if !state.config().lfs.enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    match state.lfs().head_object(&org, &repo, &oid).await {
+        Ok(Some(meta)) => {
+            state.metrics().record_lfs_request("head", "ok");
+            let mut resp = StatusCode::OK.into_response();
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(etag) = HeaderValue::from_str(&format!("\"{oid}\"")) {
+                resp.headers_mut().insert(ETAG, etag);
+            }
+            if let Ok(cl) = HeaderValue::from_str(&meta.size_bytes.to_string()) {
+                resp.headers_mut().insert(CONTENT_LENGTH, cl);
+            }
+            if let Some(vid) = meta.version_id
+                && let Ok(hv) = HeaderValue::from_str(&vid)
+            {
+                resp.headers_mut().insert(X_AMZ_VERSION_ID, hv);
+            }
+            resp
+        }
+        Ok(None) => {
+            state.metrics().record_lfs_request("head", "not_found");
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Err(err) => {
+            state.metrics().record_lfs_request("head", "error");
             depot_error_to_lfs(err)
         }
     }

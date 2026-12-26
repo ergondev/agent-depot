@@ -32,6 +32,7 @@ dependencies = [
  "agent-depot",
  "agent-depot-server",
  "clap",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

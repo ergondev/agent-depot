@@ -12,6 +12,7 @@ pub mod error;
 pub mod forge;
 pub mod icons;
 pub mod lfs;
+pub mod mcp;
 pub mod mirrors;
 pub mod s3;
 pub mod traits;
@@ -26,7 +27,10 @@ pub use cache::{
     EvictionReport, NpmCache, OciCache, OciFetchResponse, normalize_package_name,
     parse_bearer_challenge, parse_sha256_digest, rewrite_packument_tarballs,
 };
-pub use client::{DepotClient, DepotGrpcClient, DepotHttpClient, ProbeResponse};
+pub use client::{
+    DepotClient, DepotGrpcClient, DepotHttpClient, DepotNodeClient, EmbeddedDepotClient,
+    MirrorSyncParams, MirrorSyncResult, ProbeResponse,
+};
 pub use config::{
     BackupConfig, CacheConfig, CargoCacheConfig, Config, ForgeConfig, ForgeKind, LfsConfig,
     LogFormat, NodeConfig, NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig, OciCacheConfig,
@@ -46,6 +50,16 @@ pub use lfs::{
     LFS_MEDIA_TYPE, LfsAction, LfsBatchRequest, LfsBatchResponse, LfsBatchResponseObject,
     LfsObjectError, LfsObjectSpec, LfsOperation, LfsPutResult, LfsStore, lfs_object_key,
     validate_lfs_oid,
+};
+pub use mcp::{
+    ALL_MCP_TOOLS, DESTRUCTIVE_MCP_TOOLS, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    MCP_PROTOCOL_VERSION_LATEST, MCP_PROTOCOL_VERSIONS, MCP_SESSION_ID_HEADER, McpConfig,
+    McpDispatchOutcome, McpPrincipal, McpRole, McpTokenPolicy, McpUnauthenticatedPolicy,
+    TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE,
+    TOOL_LIST_BACKUPS, TOOL_LIST_ICONS, TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES,
+    TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP, authenticate_mcp_request,
+    dispatch_mcp_request, is_destructive_tool, negotiate_protocol_version, rpc_code,
+    tool_definitions,
 };
 pub use mirrors::{MirrorLayout, MirrorManager};
 pub use s3::{

@@ -13,6 +13,10 @@ service DepotService {
   rpc ListWorktrees(ListWorktreesRequest) returns (ListWorktreesResponse);
   rpc FinishWorktree(FinishWorktreeRequest) returns (FinishWorktreeResponse);
   rpc SweepWorktrees(SweepWorktreesRequest) returns (SweepWorktreesResponse);
+  rpc GetCacheStats(GetCacheStatsRequest) returns (GetCacheStatsResponse);
+  rpc EvictCache(EvictCacheRequest) returns (EvictCacheResponse);
+  rpc TriggerBackup(TriggerBackupRequest) returns (TriggerBackupResponse);
+  rpc ListBackups(ListBackupsRequest) returns (ListBackupsResponse);
 }
 
 message GetStatusRequest {}
@@ -171,4 +175,62 @@ message SweepWorktreesResponse {
   bool dry_run = 1;
   repeated SweptWorktree swept = 2;
   repeated SkippedWorktree skipped = 3;
+}
+
+message GetCacheStatsRequest {}
+
+message GetCacheStatsResponse {
+  uint64 entries = 1;
+  uint64 stored_bytes = 2;
+  uint64 hits = 3;
+  uint64 misses = 4;
+  uint64 revalidated = 5;
+  uint64 stale = 6;
+  uint64 errors = 7;
+}
+
+message EvictCacheRequest {
+  bool has_max_bytes = 1;
+  uint64 max_bytes = 2;
+}
+
+message EvictCacheResponse {
+  uint64 evicted_entries = 1;
+  uint64 evicted_bytes = 2;
+  uint64 remaining_entries = 3;
+  uint64 remaining_bytes = 4;
+}
+
+message BackupManifestMsg {
+  string org = 1;
+  string repo = 2;
+  string git_ref = 3;
+  string timestamp = 4;
+  string created_at = 5;
+  string sha256 = 6;
+  uint64 size_bytes = 7;
+  string archive_key = 8;
+  string manifest_key = 9;
+  string archive_etag = 10;
+  string archive_version_id = 11;
+}
+
+message TriggerBackupRequest {
+  string forge = 1;
+  string org = 2;
+  string repo = 3;
+  string git_ref = 4;
+}
+
+message TriggerBackupResponse {
+  BackupManifestMsg manifest = 1;
+}
+
+message ListBackupsRequest {
+  string org_filter = 1;
+  string repo_filter = 2;
+}
+
+message ListBackupsResponse {
+  repeated BackupManifestMsg backups = 1;
 }

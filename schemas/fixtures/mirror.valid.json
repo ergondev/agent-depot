@@ -1,0 +1,13 @@
+{
+  "repo": { "forge": "github", "owner": "example-org", "name": "demo" },
+  "org": "example-org",
+  "repo_name": "demo",
+  "state": "ready",
+  "default_branch": "main",
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "last_synced_at": "2026-01-01T00:00:00Z",
+  "last_error": null,
+  "size_bytes": 4096,
+  "bare_path": "/var/lib/agent-depot/mirrors/example-org/demo",
+  "base_path": "/var/lib/agent-depot/worktrees/example-org/.base/demo"
+}

@@ -38,6 +38,7 @@ pub struct BackupManager {
     mirrors: MirrorManager,
     store: Arc<dyn ObjectStore>,
     default_ref: String,
+    retention_count: Option<usize>,
 }
 
 impl BackupManager {
@@ -51,7 +52,19 @@ impl BackupManager {
             mirrors,
             store,
             default_ref: default_ref.into(),
+            retention_count: None,
         }
+    }
+
+    /// Configure the maximum number of backups to retain per repository (`None` keeps all).
+    pub fn with_retention_count(mut self, retention_count: Option<usize>) -> Self {
+        self.retention_count = retention_count;
+        self
+    }
+
+    /// Return the configured per-repository retention count, if any.
+    pub fn retention_count(&self) -> Option<usize> {
+        self.retention_count
     }
 
     /// Return the configured default git ref.
@@ -148,7 +161,34 @@ impl BackupManager {
             .put_object(&manifest_key, manifest_bytes, "application/json")
             .await?;
 
+        if let Some(keep) = self.retention_count
+            && keep > 0
+        {
+            let _ = self.prune_backups(&repo.owner, &repo.name, keep).await?;
+        }
+
         Ok(manifest)
+    }
+
+    /// Prune old backups for `org`/`repo`, retaining at most `keep` newest archives.
+    ///
+    /// Deletes both the archive object and manifest object for every pruned backup.
+    /// Returns the number of backups removed.
+    pub async fn prune_backups(&self, org: &str, repo: &str, keep: usize) -> Result<usize> {
+        if keep == 0 {
+            return Ok(0);
+        }
+        let manifests = self.list_backups(Some(org), Some(repo)).await?;
+        if manifests.len() <= keep {
+            return Ok(0);
+        }
+        let mut pruned = 0usize;
+        for old in manifests.into_iter().skip(keep) {
+            self.store.delete_object(&old.archive_key).await?;
+            self.store.delete_object(&old.manifest_key).await?;
+            pruned += 1;
+        }
+        Ok(pruned)
     }
 
     /// Back up every managed mirror currently known to [`MirrorManager`].

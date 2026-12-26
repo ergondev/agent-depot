@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/mcp-tool.schema.json",
+  "title": "McpToolCall",
+  "type": "object",
+  "required": ["name", "arguments"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "enum": [
+        "depot_list_mirrors",
+        "depot_sync_mirror",
+        "depot_create_worktree",
+        "depot_finish_worktree",
+        "depot_list_worktrees",
+        "depot_sweep_worktrees",
+        "depot_cache_stats",
+        "depot_cache_evict",
+        "depot_list_icons",
+        "depot_trigger_backup",
+        "depot_list_backups"
+      ]
+    },
+    "arguments": { "type": "object" }
+  },
+  "additionalProperties": false
+}

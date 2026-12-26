@@ -10,6 +10,7 @@ use crate::cache::{
 };
 use crate::domain::SyncMode;
 use crate::error::{DepotError, Result};
+use crate::mcp::McpConfig;
 
 /// Top-level `agent-depot` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -25,6 +26,7 @@ pub struct Config {
     pub object_store: ObjectStoreConfig,
     pub backup: BackupConfig,
     pub lfs: LfsConfig,
+    pub mcp: McpConfig,
 }
 
 /// Node identity settings.
@@ -352,6 +354,8 @@ pub struct BackupConfig {
     pub interval_seconds: u64,
     /// Default git ref to snapshot when none is specified.
     pub default_ref: String,
+    /// Optional maximum number of backups to retain per repository (`None` keeps all).
+    pub retention_count: Option<usize>,
 }
 
 impl Default for BackupConfig {
@@ -360,6 +364,7 @@ impl Default for BackupConfig {
             enabled: false,
             interval_seconds: 0,
             default_ref: "HEAD".to_string(),
+            retention_count: None,
         }
     }
 }
@@ -598,6 +603,29 @@ impl Config {
             && !default_ref.trim().is_empty()
         {
             self.backup.default_ref = default_ref;
+        }
+        if let Some(retention) = get_var("AGENT_DEPOT_BACKUP_RETENTION_COUNT") {
+            self.backup.retention_count = if retention.trim().is_empty() {
+                None
+            } else {
+                Some(retention.parse::<usize>().map_err(|e| {
+                    DepotError::Config(format!(
+                        "invalid AGENT_DEPOT_BACKUP_RETENTION_COUNT '{retention}': {e}"
+                    ))
+                })?)
+            };
+        }
+        if let Some(enabled) = get_var("AGENT_DEPOT_MCP_ENABLED") {
+            self.mcp.enabled = enabled.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!("invalid AGENT_DEPOT_MCP_ENABLED '{enabled}': {e}"))
+            })?;
+        }
+        if let Some(acl_enabled) = get_var("AGENT_DEPOT_MCP_ACL_ENABLED") {
+            self.mcp.acl_enabled = acl_enabled.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_MCP_ACL_ENABLED '{acl_enabled}': {e}"
+                ))
+            })?;
         }
         if let Some(enabled) = get_var("AGENT_DEPOT_LFS_ENABLED") {
             self.lfs.enabled = enabled.parse::<bool>().map_err(|e| {
