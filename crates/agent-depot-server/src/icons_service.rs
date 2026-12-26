@@ -250,6 +250,7 @@ fn store_icon(state: &AppState, key: &IconKey, headers: &HeaderMap, body: &[u8])
             if let Ok(count) = state.icon_store().count() {
                 state.metrics().set_icons_stored(count);
             }
+            state.notify_peer_sync();
             let etag_val = format_etag(&asset.sha256);
             let mut resp = (StatusCode::OK, Json(asset)).into_response();
             if let Ok(hv) = HeaderValue::from_str(&etag_val) {

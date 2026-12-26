@@ -21,11 +21,13 @@ pub struct WebhookTarget {
     pub secret: Option<String>,
 }
 
-/// Registry of configured GitHub and GitLab webhook handlers.
+/// Registry of configured GitHub and GitLab webhook handlers and forge adapters.
 #[derive(Clone, Default)]
 pub struct WebhookRegistry {
     github: Option<WebhookTarget>,
     gitlab: Option<WebhookTarget>,
+    github_orgs: Vec<String>,
+    gitlab_orgs: Vec<String>,
 }
 
 impl WebhookRegistry {
@@ -54,14 +56,17 @@ impl WebhookRegistry {
                     let adapter = GitHubForge::new(GitHubAppConfig {
                         name: forge_cfg.name.clone(),
                         api_url: forge_cfg.api_url.clone(),
+                        app_id: forge_cfg.app_id,
+                        installation_id: forge_cfg.installation_id,
+                        private_key_env: forge_cfg.private_key_env.clone(),
                         token_env: forge_cfg.token_env.clone(),
                         webhook_secret_env: forge_cfg.webhook_secret_env.clone(),
-                        ..GitHubAppConfig::default()
                     });
                     registry.github = Some(WebhookTarget {
                         forge: Arc::new(adapter),
                         secret,
                     });
+                    registry.github_orgs = forge_cfg.orgs.clone();
                 }
                 ForgeKind::GitLab if registry.gitlab.is_none() => {
                     let adapter = GitLabForge::new(GitLabConfig {
@@ -74,6 +79,7 @@ impl WebhookRegistry {
                         forge: Arc::new(adapter),
                         secret,
                     });
+                    registry.gitlab_orgs = forge_cfg.orgs.clone();
                 }
                 _ => {}
             }
@@ -94,12 +100,51 @@ impl WebhookRegistry {
         self
     }
 
+    /// Configure organizations to discover for the registered GitHub forge.
+    pub fn with_github_orgs(mut self, orgs: Vec<String>) -> Self {
+        self.github_orgs = orgs;
+        self
+    }
+
+    /// Configure groups to discover for the registered GitLab forge.
+    pub fn with_gitlab_orgs(mut self, orgs: Vec<String>) -> Self {
+        self.gitlab_orgs = orgs;
+        self
+    }
+
     pub fn github(&self) -> Option<&WebhookTarget> {
         self.github.as_ref()
     }
 
     pub fn gitlab(&self) -> Option<&WebhookTarget> {
         self.gitlab.as_ref()
+    }
+
+    /// Look up a registered [`Forge`] adapter by logical forge name.
+    pub fn forge_by_name(&self, name: &str) -> Option<Arc<dyn Forge>> {
+        if let Some(target) = &self.github
+            && target.forge.name() == name
+        {
+            return Some(target.forge.clone());
+        }
+        if let Some(target) = &self.gitlab
+            && target.forge.name() == name
+        {
+            return Some(target.forge.clone());
+        }
+        None
+    }
+
+    /// Return all registered `(forge, orgs)` discovery targets.
+    pub fn discovery_targets(&self) -> Vec<(Arc<dyn Forge>, Vec<String>)> {
+        let mut targets = Vec::new();
+        if let Some(target) = &self.github {
+            targets.push((target.forge.clone(), self.github_orgs.clone()));
+        }
+        if let Some(target) = &self.gitlab {
+            targets.push((target.forge.clone(), self.gitlab_orgs.clone()));
+        }
+        targets
     }
 }
 

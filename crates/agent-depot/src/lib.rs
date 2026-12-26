@@ -30,7 +30,7 @@ pub use domain::{CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, R
 pub use error::{DepotError, Result};
 pub use forge::{
     Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, GitHubAppConfig, GitHubForge,
-    GitLabConfig, GitLabForge,
+    GitLabConfig, GitLabForge, InstallationToken, inject_url_credentials, redact_url_credentials,
 };
 pub use icons::{
     CANONICAL_FAVICON_FILENAMES, IconKey, IconManifest, IconMediaType, IconStore, ProjectionConfig,

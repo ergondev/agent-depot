@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,9 @@ use subtle::ConstantTimeEq;
 
 use crate::domain::RepoId;
 use crate::error::{DepotError, Result};
-use crate::forge::{Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, header_value};
+use crate::forge::{
+    Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, header_value, inject_url_credentials,
+};
 
 /// Configuration for a GitLab forge integration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,11 +37,22 @@ impl Default for GitLabConfig {
     }
 }
 
-/// GitLab forge adapter implementing `X-Gitlab-Token` verification, event parsing, and metadata lookup.
-#[derive(Debug, Clone)]
+/// GitLab forge adapter implementing `X-Gitlab-Token` verification, event parsing,
+/// metadata lookup, and group repository discovery.
+#[derive(Clone)]
 pub struct GitLabForge {
     config: GitLabConfig,
     http: reqwest::Client,
+    token_override: Option<String>,
+}
+
+impl fmt::Debug for GitLabForge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitLabForge")
+            .field("config", &self.config)
+            .field("has_token_override", &self.token_override.is_some())
+            .finish()
+    }
 }
 
 impl GitLabForge {
@@ -47,7 +61,26 @@ impl GitLabForge {
         Self {
             config,
             http: reqwest::Client::new(),
+            token_override: None,
         }
+    }
+
+    /// Supply an explicit private or project access token instead of reading `token_env`.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token_override = token.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Resolve the configured GitLab API token, if any.
+    pub fn resolve_auth_token(&self) -> Option<String> {
+        if let Some(token) = &self.token_override {
+            return Some(token.clone());
+        }
+        self.config
+            .token_env
+            .as_deref()
+            .and_then(|key| std::env::var(key).ok())
+            .filter(|s| !s.is_empty())
     }
 
     /// Borrow the underlying [`GitLabConfig`].
@@ -202,10 +235,7 @@ impl Forge for GitLabForge {
             .get(&url)
             .header("User-Agent", format!("agent-depot/{}", crate::VERSION));
 
-        if let Some(env_key) = &self.config.token_env
-            && let Ok(token) = std::env::var(env_key)
-            && !token.is_empty()
-        {
+        if let Some(token) = self.resolve_auth_token() {
             req = req.header("PRIVATE-TOKEN", token);
         }
 
@@ -223,7 +253,9 @@ impl Forge for GitLabForge {
         struct GitLabProjectResponse {
             http_url_to_repo: String,
             default_branch: Option<String>,
+            #[serde(default)]
             archived: bool,
+            #[serde(default = "default_visibility")]
             visibility: String,
         }
 
@@ -236,6 +268,84 @@ impl Forge for GitLabForge {
             private: data.visibility != "public",
         })
     }
+
+    async fn list_org_repos(&self, org: &str) -> Result<Vec<ForgeRepoMetadata>> {
+        let base = self.config.api_url.trim_end_matches('/');
+        let encoded_org = org.replace('/', "%2F");
+        let token = self.resolve_auth_token();
+        let mut repos = Vec::new();
+        let mut page = 1u32;
+
+        loop {
+            let url = format!(
+                "{base}/groups/{encoded_org}/projects?include_subgroups=true&per_page=100&page={page}"
+            );
+            let mut req = self
+                .http
+                .get(&url)
+                .header("User-Agent", format!("agent-depot/{}", crate::VERSION));
+
+            if let Some(tok) = token.as_deref() {
+                req = req.header("PRIVATE-TOKEN", tok);
+            }
+
+            let resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(DepotError::HttpStatus {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+
+            #[derive(Deserialize)]
+            struct GitLabGroupProject {
+                path_with_namespace: String,
+                http_url_to_repo: String,
+                default_branch: Option<String>,
+                #[serde(default)]
+                archived: bool,
+                #[serde(default = "default_visibility")]
+                visibility: String,
+            }
+
+            let batch: Vec<GitLabGroupProject> = resp.json().await?;
+            let batch_len = batch.len();
+            for item in batch {
+                let (owner, name) = item
+                    .path_with_namespace
+                    .rsplit_once('/')
+                    .unwrap_or((org, item.path_with_namespace.as_str()));
+                let repo_id = RepoId::new(&self.config.name, owner, name)?;
+                repos.push(ForgeRepoMetadata {
+                    repo: repo_id,
+                    clone_url: item.http_url_to_repo,
+                    default_branch: item.default_branch.unwrap_or_else(|| "main".to_string()),
+                    archived: item.archived,
+                    private: item.visibility != "public",
+                });
+            }
+
+            if batch_len < 100 {
+                break;
+            }
+            page = page.saturating_add(1);
+        }
+
+        Ok(repos)
+    }
+
+    async fn authenticated_clone_url(&self, clone_url: &str) -> Result<String> {
+        if let Some(token) = self.resolve_auth_token() {
+            return Ok(inject_url_credentials(clone_url, "oauth2", &token));
+        }
+        Ok(clone_url.to_string())
+    }
+}
+
+fn default_visibility() -> String {
+    "private".to_string()
 }
 
 #[cfg(test)]
