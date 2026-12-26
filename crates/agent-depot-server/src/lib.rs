@@ -1,9 +1,11 @@
 //! Standalone HTTP and gRPC daemon runtime for `agent-depot`.
 
+pub mod backup_service;
 pub mod cache_service;
 pub mod grpc;
 pub mod http;
 pub mod icons_service;
+pub mod lfs_service;
 pub mod metrics;
 pub mod mirrors_service;
 pub mod reconciler;
@@ -21,6 +23,7 @@ use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing::{debug, info, warn};
 
+use crate::backup_service::BackupScheduler;
 use crate::grpc::DepotGrpcService;
 use crate::icons_service::sync_icons;
 use crate::reconciler::{
@@ -196,7 +199,15 @@ impl DepotServer {
             self.reconcile_handler,
         );
         let reconciler_fut = reconciler.run(shutdown_rx.clone());
-        let peer_sync_fut = run_peer_sync_loop(state.clone(), shutdown_rx);
+        let peer_sync_fut = run_peer_sync_loop(state.clone(), shutdown_rx.clone());
+
+        let backup_scheduler = BackupScheduler::new(
+            state.backups().clone(),
+            state.metrics().clone(),
+            state.config().backup.enabled,
+            std::time::Duration::from_secs(state.config().backup.interval_seconds),
+        );
+        let backup_fut = backup_scheduler.run(shutdown_rx);
 
         state.set_ready(true);
         info!(
@@ -222,8 +233,8 @@ impl DepotServer {
                 .map_err(DepotError::from)
         };
 
-        let (http_res, grpc_res, (), ()) =
-            tokio::join!(http_fut, grpc_fut, reconciler_fut, peer_sync_fut);
+        let (http_res, grpc_res, (), (), ()) =
+            tokio::join!(http_fut, grpc_fut, reconciler_fut, peer_sync_fut, backup_fut);
         coordinator.abort();
 
         http_res?;

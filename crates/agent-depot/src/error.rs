@@ -31,6 +31,18 @@ pub enum DepotError {
     #[error("icon error: {0}")]
     Icon(String),
 
+    /// Object store (S3 or local filesystem) error.
+    #[error("object store error: {0}")]
+    ObjectStore(String),
+
+    /// Archive backup or restore error.
+    #[error("backup error: {0}")]
+    Backup(String),
+
+    /// Git LFS protocol or validation error.
+    #[error("lfs error: {0}")]
+    Lfs(String),
+
     /// Underlying I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

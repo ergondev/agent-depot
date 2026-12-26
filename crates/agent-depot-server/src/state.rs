@@ -6,8 +6,8 @@ use std::time::Instant;
 use tokio::sync::Notify;
 
 use agent_depot::{
-    CargoSparseCache, Config, IconStore, MirrorManager, NodeStatus, NpmCache, OciCache,
-    ProjectionConfig, VERSION,
+    BackupManager, CargoSparseCache, Config, IconStore, LfsStore, MirrorManager, NodeStatus,
+    NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION, build_object_store,
 };
 
 use crate::metrics::Metrics;
@@ -35,6 +35,9 @@ struct AppStateInner {
     reconcile_queue: ReconcileQueue,
     icon_store: IconStore,
     peer_sync_notify: Arc<Notify>,
+    object_store: Arc<dyn ObjectStore>,
+    backups: BackupManager,
+    lfs: LfsStore,
 }
 
 impl AppState {
@@ -94,6 +97,16 @@ impl AppState {
             metrics.set_icons_stored(count);
         }
 
+        let fallback_store_dir = config.storage.mirrors_dir.join(".object-store");
+        let object_store = build_object_store(&config.object_store, &fallback_store_dir)
+            .map_err(|e| prometheus::Error::Msg(e.to_string()))?;
+        let backups = BackupManager::new(
+            mirrors.clone(),
+            object_store.clone(),
+            config.backup.default_ref.clone(),
+        );
+        let lfs = LfsStore::new(object_store.clone(), config.lfs.max_object_bytes);
+
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 config,
@@ -110,6 +123,9 @@ impl AppState {
                 reconcile_queue,
                 icon_store,
                 peer_sync_notify: Arc::new(Notify::new()),
+                object_store,
+                backups,
+                lfs,
             }),
         })
     }
@@ -178,6 +194,21 @@ impl AppState {
     /// Clone the notification handle used by background peer/hub sync loops.
     pub fn peer_sync_notify(&self) -> Arc<Notify> {
         self.inner.peer_sync_notify.clone()
+    }
+
+    /// Borrow the configured S3-compatible or local filesystem [`ObjectStore`].
+    pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.inner.object_store
+    }
+
+    /// Borrow the git archive [`BackupManager`].
+    pub fn backups(&self) -> &BackupManager {
+        &self.inner.backups
+    }
+
+    /// Borrow the bucket-backed Git LFS [`LfsStore`].
+    pub fn lfs(&self) -> &LfsStore {
+        &self.inner.lfs
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.
