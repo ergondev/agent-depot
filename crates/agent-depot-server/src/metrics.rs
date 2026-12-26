@@ -24,6 +24,8 @@ pub struct Metrics {
     cache_requests_total: IntCounterVec,
     cache_stored_bytes: IntGauge,
     cache_upstream_duration_seconds: HistogramVec,
+    worktrees_active: IntGauge,
+    worktree_ops_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -166,6 +168,21 @@ impl Metrics {
         )?;
         registry.register(Box::new(cache_upstream_duration_seconds.clone()))?;
 
+        let worktrees_active = IntGauge::new(
+            "agent_depot_worktrees_active",
+            "Current number of active task worktrees managed by this agent-depot node",
+        )?;
+        registry.register(Box::new(worktrees_active.clone()))?;
+
+        let worktree_ops_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_worktree_ops_total",
+                "Total number of task worktree lifecycle operations by operation and result",
+            ),
+            &["operation", "result"],
+        )?;
+        registry.register(Box::new(worktree_ops_total.clone()))?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -184,6 +201,8 @@ impl Metrics {
             cache_requests_total,
             cache_stored_bytes,
             cache_upstream_duration_seconds,
+            worktrees_active,
+            worktree_ops_total,
         })
     }
 
@@ -279,6 +298,18 @@ impl Metrics {
         self.cache_upstream_duration_seconds
             .with_label_values(&[ecosystem])
             .observe(duration_seconds);
+    }
+
+    /// Update the gauge tracking active task worktrees.
+    pub fn set_worktrees_active(&self, count: usize) {
+        self.worktrees_active.set(count as i64);
+    }
+
+    /// Increment the worktree lifecycle operation counter.
+    pub fn record_worktree_op(&self, operation: &str, result: &str) {
+        self.worktree_ops_total
+            .with_label_values(&[operation, result])
+            .inc();
     }
 
     /// Encode all registered metrics in Prometheus text exposition format.

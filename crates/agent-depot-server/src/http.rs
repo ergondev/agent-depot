@@ -17,6 +17,7 @@ use crate::icons_service::{
 use crate::mirrors_service;
 use crate::state::AppState;
 use crate::webhooks::{handle_github_webhook, handle_gitlab_webhook};
+use crate::worktrees_service;
 
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -38,6 +39,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/sync/icons", post(sync_icons_http))
         .merge(mirrors_service::routes())
+        .merge(worktrees_service::routes())
         .merge(cache_service::routes())
         .route("/webhooks/github", post(handle_github_webhook))
         .route("/webhooks/gitlab", post(handle_gitlab_webhook))

@@ -12,6 +12,7 @@ pub mod forge;
 pub mod icons;
 pub mod mirrors;
 pub mod traits;
+pub mod worktrees;
 
 pub use cache::{
     BearerChallenge, CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM, CACHE_BACKEND_OCI, CacheFetchResponse,
@@ -38,6 +39,10 @@ pub use icons::{
 };
 pub use mirrors::{MirrorLayout, MirrorManager};
 pub use traits::CacheBackend;
+pub use worktrees::{
+    CreateWorktreeParams, FinishWorktreeResult, SkippedWorktree, SweepReport, SweptWorktree,
+    WorktreeInfo, WorktreeManager,
+};
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

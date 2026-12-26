@@ -19,6 +19,14 @@ pub enum DepotError {
     #[error("mirror error: {0}")]
     Mirror(String),
 
+    /// Worktree lifecycle or safety validation error.
+    #[error("worktree error: {0}")]
+    Worktree(String),
+
+    /// Resource conflict (for example, dirty worktree or already exists).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     /// Forge integration error (webhook verification, parsing, or API call).
     #[error("forge error: {0}")]
     Forge(String),

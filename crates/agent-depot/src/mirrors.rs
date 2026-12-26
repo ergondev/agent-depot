@@ -99,6 +99,21 @@ impl MirrorLayout {
         Ok(self.worktrees_dir.join(org).join(".base").join(repo))
     }
 
+    /// Compute the canonical task directory path `<worktrees_dir>/<org>/<task>`.
+    pub fn task_dir(&self, org: &str, task: &str) -> Result<PathBuf> {
+        Self::validate_segment("org", org)?;
+        Self::validate_segment("task", task)?;
+        Ok(self.worktrees_dir.join(org).join(task))
+    }
+
+    /// Compute the canonical task worktree path `<worktrees_dir>/<org>/<task>/<repo>`.
+    pub fn task_path(&self, org: &str, task: &str, repo: &str) -> Result<PathBuf> {
+        Self::validate_segment("org", org)?;
+        Self::validate_segment("task", task)?;
+        Self::validate_segment("repo", repo)?;
+        Ok(self.worktrees_dir.join(org).join(task).join(repo))
+    }
+
     /// Compute the per-repository lockfile path `<mirrors_dir>/.locks/<org>/<repo>.lock`.
     pub fn lock_path(&self, org: &str, repo: &str) -> Result<PathBuf> {
         Self::validate_segment("org", org)?;
