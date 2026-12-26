@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use tokio::sync::Notify;
+
 use agent_depot::{
     CargoSparseCache, Config, IconStore, MirrorManager, NodeStatus, ProjectionConfig, VERSION,
 };
@@ -29,6 +31,7 @@ struct AppStateInner {
     webhooks: WebhookRegistry,
     reconcile_queue: ReconcileQueue,
     icon_store: IconStore,
+    peer_sync_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -90,6 +93,7 @@ impl AppState {
                 webhooks,
                 reconcile_queue,
                 icon_store,
+                peer_sync_notify: Arc::new(Notify::new()),
             }),
         })
     }
@@ -138,6 +142,16 @@ impl AppState {
     /// Borrow the content-addressed canonical icon store.
     pub fn icon_store(&self) -> &IconStore {
         &self.inner.icon_store
+    }
+
+    /// Trigger an immediate background peer/hub sync cycle.
+    pub fn notify_peer_sync(&self) {
+        self.inner.peer_sync_notify.notify_one();
+    }
+
+    /// Clone the notification handle used by background peer/hub sync loops.
+    pub fn peer_sync_notify(&self) -> Arc<Notify> {
+        self.inner.peer_sync_notify.clone()
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.

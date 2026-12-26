@@ -1,15 +1,26 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
 
 use crate::domain::RepoId;
 use crate::error::{DepotError, Result};
-use crate::forge::{Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, header_value};
+use crate::forge::{
+    Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, header_value, inject_url_credentials,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -47,11 +58,52 @@ impl Default for GitHubAppConfig {
     }
 }
 
-/// GitHub forge adapter implementing webhook verification, event parsing, and metadata lookup.
-#[derive(Debug, Clone)]
+/// GitHub App installation access token returned by the token exchange endpoint.
+///
+/// The secret `token` value is redacted in [`fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct InstallationToken {
+    pub token: String,
+    pub expires_at: Option<String>,
+}
+
+impl fmt::Debug for InstallationToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstallationToken")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct CachedToken {
+    token: String,
+    expires_at_unix: u64,
+}
+
+/// GitHub forge adapter implementing webhook verification, event parsing,
+/// GitHub App JWT/installation token auth, and repository discovery.
+#[derive(Clone)]
 pub struct GitHubForge {
     config: GitHubAppConfig,
     http: reqwest::Client,
+    token_override: Option<String>,
+    private_key_pem_override: Option<String>,
+    cached_installation_token: Arc<Mutex<Option<CachedToken>>>,
+}
+
+impl fmt::Debug for GitHubForge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitHubForge")
+            .field("config", &self.config)
+            .field("has_token_override", &self.token_override.is_some())
+            .field(
+                "has_private_key_override",
+                &self.private_key_pem_override.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl GitHubForge {
@@ -60,12 +112,163 @@ impl GitHubForge {
         Self {
             config,
             http: reqwest::Client::new(),
+            token_override: None,
+            private_key_pem_override: None,
+            cached_installation_token: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Supply an explicit bearer token directly instead of reading from `token_env`.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token_override = token.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Supply an explicit GitHub App private key PEM instead of reading from `private_key_env`.
+    pub fn with_private_key_pem(mut self, pem: Option<String>) -> Self {
+        self.private_key_pem_override = pem.filter(|s| !s.trim().is_empty());
+        self
     }
 
     /// Borrow the underlying [`GitHubAppConfig`].
     pub fn config(&self) -> &GitHubAppConfig {
         &self.config
+    }
+
+    /// Mint a short-lived RS256 GitHub App JWT using a PKCS#1 or PKCS#8 RSA private key PEM.
+    pub fn mint_app_jwt(
+        &self,
+        private_key_pem: &str,
+        app_id: u64,
+        now_unix: u64,
+    ) -> Result<String> {
+        let key_pair = decode_rsa_key_pair_pem(private_key_pem)?;
+        let header_json = serde_json::to_vec(&json!({
+            "alg": "RS256",
+            "typ": "JWT",
+        }))?;
+        let claims_json = serde_json::to_vec(&json!({
+            "iat": now_unix.saturating_sub(60),
+            "exp": now_unix.saturating_add(540),
+            "iss": app_id.to_string(),
+        }))?;
+
+        let header_b64 = URL_SAFE_NO_PAD.encode(header_json);
+        let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json);
+        let signing_input = format!("{header_b64}.{claims_b64}");
+
+        let rng = SystemRandom::new();
+        let mut signature = vec![0u8; key_pair.public().modulus_len()];
+        key_pair
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &rng,
+                signing_input.as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_| DepotError::Forge("failed to sign github app JWT".to_string()))?;
+
+        let sig_b64 = URL_SAFE_NO_PAD.encode(signature);
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+
+    /// Exchange a GitHub App JWT for an installation access token.
+    pub async fn exchange_installation_token(
+        &self,
+        jwt: &str,
+        installation_id: u64,
+    ) -> Result<InstallationToken> {
+        let base = self.config.api_url.trim_end_matches('/');
+        let url = format!("{base}/app/installations/{installation_id}/access_tokens");
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", format!("agent-depot/{}", crate::VERSION))
+            .bearer_auth(jwt)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let token: InstallationToken = resp.json().await?;
+        if token.token.is_empty() {
+            return Err(DepotError::Forge(
+                "github installation token response contained an empty token".to_string(),
+            ));
+        }
+        Ok(token)
+    }
+
+    /// Resolve a usable bearer token from cache, GitHub App JWT exchange, or static token config.
+    pub async fn resolve_auth_token(&self) -> Result<Option<String>> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        if let (Some(app_id), Some(installation_id)) =
+            (self.config.app_id, self.config.installation_id)
+        {
+            let pem = self.private_key_pem_override.clone().or_else(|| {
+                self.config
+                    .private_key_env
+                    .as_deref()
+                    .and_then(|key| std::env::var(key).ok())
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+            if let Some(pem) = pem {
+                {
+                    let cache = self.cached_installation_token.lock().await;
+                    if let Some(cached) = cache.as_ref()
+                        && cached.expires_at_unix > now.saturating_add(60)
+                    {
+                        return Ok(Some(cached.token.clone()));
+                    }
+                }
+
+                let jwt = self.mint_app_jwt(&pem, app_id, now)?;
+                let exchanged = self
+                    .exchange_installation_token(&jwt, installation_id)
+                    .await?;
+                let expires_at_unix = exchanged
+                    .expires_at
+                    .as_deref()
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| dt.with_timezone(&Utc).timestamp().max(0) as u64)
+                    .unwrap_or_else(|| now.saturating_add(3000));
+
+                let mut cache = self.cached_installation_token.lock().await;
+                *cache = Some(CachedToken {
+                    token: exchanged.token.clone(),
+                    expires_at_unix,
+                });
+                return Ok(Some(exchanged.token));
+            }
+        }
+
+        if let Some(token) = &self.token_override {
+            return Ok(Some(token.clone()));
+        }
+
+        if let Some(env_key) = &self.config.token_env
+            && let Ok(token) = std::env::var(env_key)
+            && !token.is_empty()
+        {
+            return Ok(Some(token));
+        }
+
+        Ok(None)
     }
 
     /// Compute the `sha256=<hex>` signature header value for a GitHub webhook payload.
@@ -227,12 +430,10 @@ impl Forge for GitHubForge {
             .http
             .get(&url)
             .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", format!("agent-depot/{}", crate::VERSION));
 
-        if let Some(env_key) = &self.config.token_env
-            && let Ok(token) = std::env::var(env_key)
-            && !token.is_empty()
-        {
+        if let Some(token) = self.resolve_auth_token().await? {
             req = req.bearer_auth(token);
         }
 
@@ -249,8 +450,10 @@ impl Forge for GitHubForge {
         #[derive(Deserialize)]
         struct GitHubRepoResponse {
             clone_url: String,
-            default_branch: String,
+            default_branch: Option<String>,
+            #[serde(default)]
             archived: bool,
+            #[serde(default)]
             private: bool,
         }
 
@@ -258,10 +461,147 @@ impl Forge for GitHubForge {
         Ok(ForgeRepoMetadata {
             repo: repo.clone(),
             clone_url: data.clone_url,
-            default_branch: data.default_branch,
+            default_branch: data.default_branch.unwrap_or_else(|| "main".to_string()),
             archived: data.archived,
             private: data.private,
         })
+    }
+
+    async fn list_org_repos(&self, org: &str) -> Result<Vec<ForgeRepoMetadata>> {
+        let base = self.config.api_url.trim_end_matches('/');
+        let token = self.resolve_auth_token().await?;
+        let mut repos = Vec::new();
+        let mut page = 1u32;
+
+        loop {
+            let url = format!("{base}/orgs/{org}/repos?type=all&per_page=100&page={page}");
+            let mut req = self
+                .http
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", format!("agent-depot/{}", crate::VERSION));
+
+            if let Some(tok) = token.as_deref() {
+                req = req.bearer_auth(tok);
+            }
+
+            let resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(DepotError::HttpStatus {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+
+            #[derive(Deserialize)]
+            struct GitHubOrgRepo {
+                name: String,
+                owner: Option<GitHubOwner>,
+                clone_url: String,
+                default_branch: Option<String>,
+                #[serde(default)]
+                archived: bool,
+                #[serde(default)]
+                private: bool,
+            }
+
+            #[derive(Deserialize)]
+            struct GitHubOwner {
+                login: String,
+            }
+
+            let batch: Vec<GitHubOrgRepo> = resp.json().await?;
+            let batch_len = batch.len();
+            for item in batch {
+                let owner = item
+                    .owner
+                    .map(|o| o.login)
+                    .unwrap_or_else(|| org.to_string());
+                let repo_id = RepoId::new(&self.config.name, owner, item.name)?;
+                repos.push(ForgeRepoMetadata {
+                    repo: repo_id,
+                    clone_url: item.clone_url,
+                    default_branch: item.default_branch.unwrap_or_else(|| "main".to_string()),
+                    archived: item.archived,
+                    private: item.private,
+                });
+            }
+
+            if batch_len < 100 {
+                break;
+            }
+            page = page.saturating_add(1);
+        }
+
+        Ok(repos)
+    }
+
+    async fn authenticated_clone_url(&self, clone_url: &str) -> Result<String> {
+        if let Some(token) = self.resolve_auth_token().await? {
+            return Ok(inject_url_credentials(clone_url, "x-access-token", &token));
+        }
+        Ok(clone_url.to_string())
+    }
+}
+
+fn extract_pem_body(pem: &str, begin_marker: &str, end_marker: &str) -> Result<String> {
+    let start = pem
+        .find(begin_marker)
+        .ok_or_else(|| DepotError::Forge("missing PEM begin marker".to_string()))?
+        + begin_marker.len();
+    let end = pem[start..]
+        .find(end_marker)
+        .ok_or_else(|| DepotError::Forge("missing PEM end marker".to_string()))?
+        + start;
+    let cleaned: String = pem[start..end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(DepotError::Forge("PEM key body is empty".to_string()));
+    }
+    Ok(cleaned)
+}
+
+fn decode_rsa_key_pair_pem(pem: &str) -> Result<RsaKeyPair> {
+    let trimmed = pem.trim();
+    let (is_pkcs8, body_b64) = if trimmed.contains("-----BEGIN PRIVATE KEY-----") {
+        (
+            true,
+            extract_pem_body(
+                trimmed,
+                "-----BEGIN PRIVATE KEY-----",
+                "-----END PRIVATE KEY-----",
+            )?,
+        )
+    } else if trimmed.contains("-----BEGIN RSA PRIVATE KEY-----") {
+        (
+            false,
+            extract_pem_body(
+                trimmed,
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "-----END RSA PRIVATE KEY-----",
+            )?,
+        )
+    } else {
+        return Err(DepotError::Forge(
+            "github app private key PEM must be PKCS#1 or PKCS#8 RSA format".to_string(),
+        ));
+    };
+
+    let der = STANDARD
+        .decode(body_b64)
+        .map_err(|_| DepotError::Forge("invalid base64 in github app private key".to_string()))?;
+
+    if is_pkcs8 {
+        RsaKeyPair::from_pkcs8(&der)
+            .map_err(|_| DepotError::Forge("failed to parse PKCS#8 RSA private key".to_string()))
+    } else {
+        RsaKeyPair::from_der(&der)
+            .map_err(|_| DepotError::Forge("failed to parse PKCS#1 RSA private key".to_string()))
     }
 }
 

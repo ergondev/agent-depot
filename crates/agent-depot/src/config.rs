@@ -62,6 +62,8 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
+    /// Root data directory for daemon state (for example durable reconciliation queue snapshots).
+    pub data_dir: PathBuf,
     /// Directory storing bare Git repository mirrors.
     pub mirrors_dir: PathBuf,
     /// Directory storing managed Git worktrees.
@@ -79,6 +81,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
+            data_dir: PathBuf::from("/var/lib/agent-depot"),
             mirrors_dir: PathBuf::from("/var/lib/agent-depot/mirrors"),
             worktrees_dir: PathBuf::from("/var/lib/agent-depot/worktrees"),
             icons_dir: PathBuf::from("/var/lib/agent-depot/icons"),
@@ -86,6 +89,13 @@ impl Default for StorageConfig {
             icons_projection_template: None,
             cache_dir: PathBuf::from("/var/lib/agent-depot/cache"),
         }
+    }
+}
+
+impl StorageConfig {
+    /// Return the directory used for the durable reconciliation queue under `data_dir`.
+    pub fn queue_dir(&self) -> PathBuf {
+        self.data_dir.join("queue")
     }
 }
 
@@ -146,6 +156,18 @@ pub struct ForgeConfig {
     pub token_env: Option<String>,
     /// Environment variable name holding the webhook verification secret.
     pub webhook_secret_env: Option<String>,
+    /// Optional GitHub App ID for RS256 JWT authentication.
+    #[serde(default)]
+    pub app_id: Option<u64>,
+    /// Optional GitHub App installation ID for installation access token exchange.
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    /// Optional environment variable name holding the GitHub App private key PEM.
+    #[serde(default)]
+    pub private_key_env: Option<String>,
+    /// Organizations or groups to discover repositories from during periodic sweeps.
+    #[serde(default)]
+    pub orgs: Vec<String>,
 }
 
 /// Structured log output format.
@@ -262,6 +284,9 @@ impl Config {
             self.server.grpc_bind = addr.parse().map_err(|e| {
                 DepotError::Config(format!("invalid AGENT_DEPOT_GRPC_BIND '{addr}': {e}"))
             })?;
+        }
+        if let Some(dir) = get_var("AGENT_DEPOT_DATA_DIR") {
+            self.storage.data_dir = PathBuf::from(dir);
         }
         if let Some(dir) = get_var("AGENT_DEPOT_MIRRORS_DIR") {
             self.storage.mirrors_dir = PathBuf::from(dir);

@@ -24,4 +24,5 @@ tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 reqwest.workspace = true

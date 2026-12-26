@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use crate::config::StorageConfig;
 use crate::domain::{MirrorState, MirrorStatus, RepoId};
 use crate::error::{DepotError, Result};
+use crate::forge::redact_url_credentials;
 
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
@@ -650,7 +651,10 @@ fn dir_size_bytes(path: &Path) -> u64 {
 fn validate_upstream_url(url: &str) -> Result<()> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
-        return Err(DepotError::Mirror(format!("invalid upstream URL '{url}'")));
+        return Err(DepotError::Mirror(format!(
+            "invalid upstream URL '{}'",
+            redact_url_credentials(url)
+        )));
     }
     Ok(())
 }
@@ -678,12 +682,16 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
         .await?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = redact_url_credentials(&String::from_utf8_lossy(&output.stderr))
+            .trim()
+            .to_string();
+        let stdout = redact_url_credentials(&String::from_utf8_lossy(&output.stdout))
+            .trim()
+            .to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let safe_args = redact_url_credentials(&args.join(" "));
         return Err(DepotError::Mirror(format!(
-            "git {} failed (status {}): {detail}",
-            args.join(" "),
+            "git {safe_args} failed (status {}): {detail}",
             output.status
         )));
     }
