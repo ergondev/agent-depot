@@ -1,0 +1,10 @@
+{
+  "org": "example-org",
+  "repo": "demo",
+  "task": "task-1",
+  "path": "/var/lib/agent-depot/worktrees/example-org/task-1/demo",
+  "branch": "task-1",
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "dirty": false,
+  "age_secs": 12
+}

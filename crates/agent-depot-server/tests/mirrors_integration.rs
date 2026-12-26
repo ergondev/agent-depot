@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_depot::{
-    Config, DepotClient, DepotError, MirrorLayout, MirrorManager, MirrorState, RepoId,
+    Config, DepotError, DepotNodeClient, MirrorLayout, MirrorManager, MirrorState, RepoId,
 };
 use agent_depot_server::DepotServer;
 use agent_depot_server::mirrors_service::ListMirrorsHttpResponse;
@@ -268,9 +268,9 @@ async fn http_and_grpc_mirror_endpoints_and_metrics_end_to_end() {
     // 5. Commit a new change upstream and trigger sync via gRPC TriggerMirrorSync.
     let sha2 = commit_upstream_file(&upstream_dir, "NEW.txt", "from grpc\n", "second commit");
 
-    let mut client = DepotClient::connect(&http_url, &grpc_url)
+    let mut client = DepotNodeClient::connect(&http_url, &grpc_url)
         .await
-        .expect("connect DepotClient");
+        .expect("connect DepotNodeClient");
     let grpc = client.grpc_mut().unwrap();
 
     let repo_id = RepoId::new("github", "ergondev", "api-demo").unwrap();

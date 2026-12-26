@@ -16,6 +16,7 @@ use crate::icons_service::{
     put_repo_icon_http, sync_icons_http,
 };
 use crate::lfs_service;
+use crate::mcp_service;
 use crate::mirrors_service;
 use crate::state::AppState;
 use crate::webhooks::{handle_github_webhook, handle_gitlab_webhook};
@@ -45,6 +46,7 @@ pub fn router(state: AppState) -> Router {
         .merge(cache_service::routes())
         .merge(backup_service::routes())
         .merge(lfs_service::routes())
+        .merge(mcp_service::routes())
         .route("/webhooks/github", post(handle_github_webhook))
         .route("/webhooks/gitlab", post(handle_gitlab_webhook))
         .layer(middleware::from_fn_with_state(

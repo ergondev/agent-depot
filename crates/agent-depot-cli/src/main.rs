@@ -3,10 +3,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_depot::{
-    Config, DepotGrpcClient, DepotHttpClient, LogFormat, ObservabilityConfig, SyncMode, VERSION,
+    Config, CreateWorktreeParams, DepotClient, DepotGrpcClient, DepotHttpClient, LogFormat,
+    MirrorSyncParams, ObservabilityConfig, SyncMode, VERSION,
 };
 use agent_depot_server::DepotServer;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -20,9 +22,24 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, Clone, Args)]
+struct TargetArgs {
+    /// Target HTTP endpoint URL.
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    endpoint: String,
+
+    /// Optional gRPC endpoint URL; when provided, routes the command over gRPC.
+    #[arg(long)]
+    grpc_endpoint: Option<String>,
+
+    /// Print output as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the agent-depot HTTP and gRPC daemon.
+    /// Start the agent-depot HTTP, gRPC, and stateless MCP daemon.
     Serve {
         /// Optional path to a TOML configuration file.
         #[arg(short, long, env = "AGENT_DEPOT_CONFIG")]
@@ -51,6 +68,10 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         endpoint: String,
 
+        /// Optional gRPC endpoint URL.
+        #[arg(long)]
+        grpc_endpoint: Option<String>,
+
         /// Query via gRPC (`DepotService::GetStatus`) instead of HTTP (`GET /v1/status`).
         #[arg(long)]
         grpc: bool,
@@ -65,6 +86,253 @@ enum Commands {
         /// Print output as JSON.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Manage bare git repository mirrors.
+    Mirror {
+        #[command(subcommand)]
+        action: MirrorCommands,
+    },
+
+    /// Manage isolated task worktrees.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeCommands,
+    },
+
+    /// Inspect and synchronize canonical repository/org icons.
+    Icon {
+        #[command(subcommand)]
+        action: IconCommands,
+    },
+
+    /// Inspect and evict pull-through package and OCI caches.
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommands,
+    },
+
+    /// Verify Git LFS objects stored in the bucket-backed LFS server.
+    Lfs {
+        #[command(subcommand)]
+        action: LfsCommands,
+    },
+
+    /// Create and list S3-compatible git archive backups.
+    Backup {
+        #[command(subcommand)]
+        action: BackupCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MirrorCommands {
+    /// List managed mirrors.
+    List {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Optional forge filter.
+        #[arg(long)]
+        forge: Option<String>,
+
+        /// Optional owner/org filter.
+        #[arg(long)]
+        org: Option<String>,
+    },
+
+    /// Create or synchronize a bare git mirror.
+    Sync {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Repository organization or owner.
+        #[arg(long)]
+        org: String,
+
+        /// Repository name.
+        #[arg(long)]
+        repo: String,
+
+        /// Logical forge name.
+        #[arg(long)]
+        forge: Option<String>,
+
+        /// Upstream git URL (required on initial mirror creation).
+        #[arg(long)]
+        upstream_url: Option<String>,
+
+        /// Force synchronization even if recently updated.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeCommands {
+    /// Create a managed task worktree.
+    Create {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        org: String,
+
+        #[arg(long)]
+        repo: String,
+
+        #[arg(long)]
+        task: String,
+
+        #[arg(long, default_value = "")]
+        branch: String,
+
+        #[arg(long, default_value = "")]
+        base_ref: String,
+    },
+
+    /// Remove a managed task worktree.
+    Finish {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        org: String,
+
+        #[arg(long)]
+        repo: String,
+
+        #[arg(long)]
+        task: String,
+
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// List managed task worktrees.
+    List {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        org: Option<String>,
+
+        #[arg(long)]
+        repo: Option<String>,
+    },
+
+    /// Sweep stale clean task worktrees.
+    Sweep {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        max_age_secs: u64,
+
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IconCommands {
+    /// List canonical icons stored on the node.
+    List {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+
+    /// Trigger cross-node icon synchronization.
+    Sync {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Optional peer node IDs to synchronize with.
+        #[arg(long)]
+        peer: Vec<String>,
+
+        /// Force a full resync instead of incremental delta sync.
+        #[arg(long)]
+        full_resync: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommands {
+    /// Return combined pull-through cache statistics.
+    Stats {
+        #[command(flatten)]
+        target: TargetArgs,
+    },
+
+    /// Evict least-recently-used pull-through cache entries.
+    Evict {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LfsCommands {
+    /// Verify that a stored Git LFS object exists and matches the expected size.
+    Verify {
+        /// Target HTTP endpoint URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+
+        #[arg(long)]
+        org: String,
+
+        #[arg(long)]
+        repo: String,
+
+        #[arg(long)]
+        oid: String,
+
+        #[arg(long)]
+        size: u64,
+
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommands {
+    /// Create and upload an archive backup for a mirrored repository.
+    Create {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        org: String,
+
+        #[arg(long)]
+        repo: String,
+
+        #[arg(long)]
+        forge: Option<String>,
+
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+    },
+
+    /// List stored archive backup manifests.
+    List {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        org: Option<String>,
+
+        #[arg(long)]
+        repo: Option<String>,
     },
 }
 
@@ -83,6 +351,20 @@ fn init_tracing(obs: &ObservabilityConfig) {
             let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
         }
     }
+}
+
+async fn connect_client(target: &TargetArgs) -> agent_depot::Result<Box<dyn DepotClient>> {
+    if let Some(grpc_url) = target.grpc_endpoint.as_deref() {
+        let client = DepotGrpcClient::connect(grpc_url).await?;
+        Ok(Box::new(client))
+    } else {
+        Ok(Box::new(DepotHttpClient::new(&target.endpoint)))
+    }
+}
+
+fn print_json<T: Serialize>(value: &T) -> agent_depot::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
 }
 
 #[tokio::main]
@@ -128,10 +410,14 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
         }
         Commands::Status {
             endpoint,
+            grpc_endpoint,
             grpc,
             json,
         } => {
-            let status = if grpc {
+            let status = if let Some(grpc_url) = grpc_endpoint {
+                let mut client = DepotGrpcClient::connect(grpc_url).await?;
+                client.get_status().await?
+            } else if grpc {
                 let mut client = DepotGrpcClient::connect(endpoint).await?;
                 client.get_status().await?
             } else {
@@ -140,7 +426,7 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
             };
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                print_json(&status)?;
             } else {
                 println!("node_id:        {}", status.node_id);
                 println!("version:        {}", status.version);
@@ -153,15 +439,281 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
         }
         Commands::Version { json } => {
             if json {
-                let payload = serde_json::json!({
+                print_json(&serde_json::json!({
                     "name": "agent-depot",
                     "version": VERSION,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                }))?;
             } else {
                 println!("agent-depot {VERSION}");
             }
         }
+        Commands::Mirror { action } => match action {
+            MirrorCommands::List { target, forge, org } => {
+                let client = connect_client(&target).await?;
+                let mirrors = client
+                    .list_mirrors(forge.as_deref(), org.as_deref())
+                    .await?;
+                if target.json {
+                    print_json(&serde_json::json!({ "mirrors": mirrors }))?;
+                } else {
+                    for m in mirrors {
+                        println!("{}  {}  {} bytes", m.repo, m.state, m.size_bytes);
+                    }
+                }
+            }
+            MirrorCommands::Sync {
+                target,
+                org,
+                repo,
+                forge,
+                upstream_url,
+                force,
+            } => {
+                let client = connect_client(&target).await?;
+                let res = client
+                    .sync_mirror(&MirrorSyncParams {
+                        forge,
+                        org,
+                        repo,
+                        upstream_url,
+                        force,
+                    })
+                    .await?;
+                if target.json {
+                    print_json(&res)?;
+                } else {
+                    println!("{}", res.message);
+                }
+            }
+        },
+        Commands::Worktree { action } => match action {
+            WorktreeCommands::Create {
+                target,
+                org,
+                repo,
+                task,
+                branch,
+                base_ref,
+            } => {
+                let client = connect_client(&target).await?;
+                let wt = client
+                    .create_worktree(&CreateWorktreeParams {
+                        org,
+                        repo,
+                        task,
+                        branch,
+                        base_ref,
+                    })
+                    .await?;
+                if target.json {
+                    print_json(&wt)?;
+                } else {
+                    println!(
+                        "{}/{}/{}  {}  {}",
+                        wt.org,
+                        wt.repo,
+                        wt.task,
+                        wt.branch,
+                        wt.path.display()
+                    );
+                }
+            }
+            WorktreeCommands::Finish {
+                target,
+                org,
+                repo,
+                task,
+                force,
+            } => {
+                let client = connect_client(&target).await?;
+                let res = client.finish_worktree(&org, &repo, &task, force).await?;
+                if target.json {
+                    print_json(&res)?;
+                } else {
+                    println!("{}", res.message);
+                }
+            }
+            WorktreeCommands::List { target, org, repo } => {
+                let client = connect_client(&target).await?;
+                let worktrees = client
+                    .list_worktrees(org.as_deref(), repo.as_deref())
+                    .await?;
+                if target.json {
+                    print_json(&serde_json::json!({ "worktrees": worktrees }))?;
+                } else {
+                    for wt in worktrees {
+                        println!(
+                            "{}/{}/{}  {}  dirty={}  {}",
+                            wt.org,
+                            wt.repo,
+                            wt.task,
+                            wt.branch,
+                            wt.dirty,
+                            wt.path.display()
+                        );
+                    }
+                }
+            }
+            WorktreeCommands::Sweep {
+                target,
+                max_age_secs,
+                dry_run,
+            } => {
+                let client = connect_client(&target).await?;
+                let report = client.sweep_worktrees(max_age_secs, dry_run).await?;
+                if target.json {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "dry_run={} swept={} skipped={}",
+                        report.dry_run,
+                        report.swept.len(),
+                        report.skipped.len()
+                    );
+                }
+            }
+        },
+        Commands::Icon { action } => match action {
+            IconCommands::List { target, prefix } => {
+                let client = connect_client(&target).await?;
+                let icons = client.list_icons(prefix.as_deref()).await?;
+                if target.json {
+                    print_json(&serde_json::json!({ "icons": icons }))?;
+                } else {
+                    for icon in icons {
+                        println!(
+                            "{}  {}  {} bytes",
+                            icon.id, icon.content_type, icon.size_bytes
+                        );
+                    }
+                }
+            }
+            IconCommands::Sync {
+                target,
+                peer,
+                full_resync,
+            } => {
+                if let Some(grpc_url) = target.grpc_endpoint.as_deref() {
+                    let mut client = DepotGrpcClient::connect(grpc_url).await?;
+                    let resp = client.sync_peers(peer, full_resync).await?;
+                    if target.json {
+                        print_json(&serde_json::json!({
+                            "accepted": resp.accepted,
+                            "peers": resp.peers.len(),
+                        }))?;
+                    } else {
+                        println!("accepted={} peers={}", resp.accepted, resp.peers.len());
+                    }
+                } else {
+                    let client = DepotHttpClient::new(&target.endpoint);
+                    let resp = client.sync_icons(&peer, full_resync).await?;
+                    if target.json {
+                        print_json(&resp)?;
+                    } else {
+                        println!("{resp}");
+                    }
+                }
+            }
+        },
+        Commands::Cache { action } => match action {
+            CacheCommands::Stats { target } => {
+                let client = connect_client(&target).await?;
+                let stats = client.cache_stats().await?;
+                if target.json {
+                    print_json(&stats)?;
+                } else {
+                    println!(
+                        "entries={} stored_bytes={} hits={} misses={} revalidated={} stale={} errors={}",
+                        stats.entries,
+                        stats.stored_bytes,
+                        stats.hits,
+                        stats.misses,
+                        stats.revalidated,
+                        stats.stale,
+                        stats.errors
+                    );
+                }
+            }
+            CacheCommands::Evict { target, max_bytes } => {
+                let client = connect_client(&target).await?;
+                let report = client.cache_evict(max_bytes).await?;
+                if target.json {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "evicted_entries={} freed_bytes={} remaining_entries={} remaining_bytes={}",
+                        report.evicted_entries,
+                        report.freed_bytes,
+                        report.remaining_entries,
+                        report.remaining_bytes
+                    );
+                }
+            }
+        },
+        Commands::Lfs { action } => match action {
+            LfsCommands::Verify {
+                endpoint,
+                org,
+                repo,
+                oid,
+                size,
+                json,
+            } => {
+                let client = DepotHttpClient::new(endpoint);
+                client.lfs_verify(&org, &repo, &oid, size).await?;
+                if json {
+                    print_json(&serde_json::json!({
+                        "verified": true,
+                        "org": org,
+                        "repo": repo,
+                        "oid": oid,
+                        "size": size,
+                    }))?;
+                } else {
+                    println!("verified {org}/{repo} {oid} ({size} bytes)");
+                }
+            }
+        },
+        Commands::Backup { action } => match action {
+            BackupCommands::Create {
+                target,
+                org,
+                repo,
+                forge,
+                git_ref,
+            } => {
+                let client = connect_client(&target).await?;
+                let manifest = client
+                    .trigger_backup(forge.as_deref(), &org, &repo, git_ref.as_deref())
+                    .await?;
+                if target.json {
+                    print_json(&manifest)?;
+                } else {
+                    println!(
+                        "{}/{}  {}  {} bytes  {}",
+                        manifest.org,
+                        manifest.repo,
+                        manifest.git_ref,
+                        manifest.size_bytes,
+                        manifest.archive_key
+                    );
+                }
+            }
+            BackupCommands::List { target, org, repo } => {
+                let client = connect_client(&target).await?;
+                let backups = client.list_backups(org.as_deref(), repo.as_deref()).await?;
+                if target.json {
+                    print_json(&serde_json::json!({ "backups": backups }))?;
+                } else {
+                    for b in backups {
+                        println!(
+                            "{}/{}  {}  {} bytes  {}",
+                            b.org, b.repo, b.timestamp, b.size_bytes, b.archive_key
+                        );
+                    }
+                }
+            }
+        },
     }
 
     Ok(())

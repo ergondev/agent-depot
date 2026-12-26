@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DepotError, Result};
 use crate::icons::compute_sha256;
 use crate::mirrors::MirrorLayout;
-use crate::s3::ObjectStore;
+use crate::s3::{ObjectMetadata, ObjectStore};
 
 /// Official Git LFS JSON media type.
 pub const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
@@ -347,6 +347,17 @@ impl LfsStore {
             version_id: put.version_id,
             already_existed: false,
         })
+    }
+
+    /// Retrieve metadata for an LFS object without downloading its body.
+    pub async fn head_object(
+        &self,
+        org: &str,
+        repo: &str,
+        oid: &str,
+    ) -> Result<Option<ObjectMetadata>> {
+        let key = lfs_object_key(org, repo, oid)?;
+        self.store.head_object(&key).await
     }
 
     /// Retrieve an LFS object's bytes and metadata, or `Ok(None)` if missing.

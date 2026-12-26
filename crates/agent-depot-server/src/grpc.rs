@@ -1,10 +1,14 @@
+use agent_depot::{BackupManifest, CacheBackend, CacheStats, DepotError, RepoId};
 use agent_depot_proto::v1::depot_service_server::{DepotService, DepotServiceServer};
 use agent_depot_proto::v1::{
-    CreateWorktreeRequest, CreateWorktreeResponse, FinishWorktreeRequest, FinishWorktreeResponse,
-    GetIconBlobRequest, GetIconBlobResponse, GetIconManifestRequest, GetIconManifestResponse,
-    GetStatusRequest, GetStatusResponse, ListMirrorsRequest, ListMirrorsResponse,
-    ListWorktreesRequest, ListWorktreesResponse, SweepWorktreesRequest, SweepWorktreesResponse,
-    SyncPeersRequest, SyncPeersResponse, TriggerMirrorSyncRequest, TriggerMirrorSyncResponse,
+    BackupManifestMsg, CreateWorktreeRequest, CreateWorktreeResponse, EvictCacheRequest,
+    EvictCacheResponse, FinishWorktreeRequest, FinishWorktreeResponse, GetCacheStatsRequest,
+    GetCacheStatsResponse, GetIconBlobRequest, GetIconBlobResponse, GetIconManifestRequest,
+    GetIconManifestResponse, GetStatusRequest, GetStatusResponse, ListBackupsRequest,
+    ListBackupsResponse, ListMirrorsRequest, ListMirrorsResponse, ListWorktreesRequest,
+    ListWorktreesResponse, SweepWorktreesRequest, SweepWorktreesResponse, SyncPeersRequest,
+    SyncPeersResponse, TriggerBackupRequest, TriggerBackupResponse, TriggerMirrorSyncRequest,
+    TriggerMirrorSyncResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -166,5 +170,177 @@ impl DepotService for DepotGrpcService {
             .await
             .map_err(|err| *err)?;
         Ok(Response::new(resp))
+    }
+
+    async fn get_cache_stats(
+        &self,
+        _request: Request<GetCacheStatsRequest>,
+    ) -> Result<Response<GetCacheStatsResponse>, Status> {
+        let cargo = self
+            .state
+            .cargo_cache()
+            .stats()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let npm = self
+            .state
+            .npm_cache()
+            .stats()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let oci = self
+            .state
+            .oci_cache()
+            .stats()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let combined = CacheStats {
+            entries: cargo.entries,
+            stored_bytes: cargo.stored_bytes,
+            hits: cargo.hits + npm.hits + oci.hits,
+            misses: cargo.misses + npm.misses + oci.misses,
+            revalidated: cargo.revalidated + npm.revalidated + oci.revalidated,
+            stale: cargo.stale + npm.stale + oci.stale,
+            errors: cargo.errors + npm.errors + oci.errors,
+        };
+        self.state
+            .metrics()
+            .set_cache_stored_bytes(combined.stored_bytes);
+        self.state
+            .metrics()
+            .record_grpc_request("GetCacheStats", "OK");
+        Ok(Response::new(GetCacheStatsResponse {
+            entries: combined.entries,
+            stored_bytes: combined.stored_bytes,
+            hits: combined.hits,
+            misses: combined.misses,
+            revalidated: combined.revalidated,
+            stale: combined.stale,
+            errors: combined.errors,
+        }))
+    }
+
+    async fn evict_cache(
+        &self,
+        request: Request<EvictCacheRequest>,
+    ) -> Result<Response<EvictCacheResponse>, Status> {
+        let req = request.into_inner();
+        let max_bytes = if req.has_max_bytes {
+            Some(req.max_bytes)
+        } else {
+            self.state.config().cache.max_bytes
+        };
+        let report = self
+            .state
+            .cargo_cache()
+            .store()
+            .evict_lru(max_bytes)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        self.state
+            .metrics()
+            .set_cache_stored_bytes(report.remaining_bytes);
+        self.state.metrics().record_grpc_request("EvictCache", "OK");
+        Ok(Response::new(EvictCacheResponse {
+            evicted_entries: report.evicted_entries,
+            evicted_bytes: report.freed_bytes,
+            remaining_entries: report.remaining_entries,
+            remaining_bytes: report.remaining_bytes,
+        }))
+    }
+
+    async fn trigger_backup(
+        &self,
+        request: Request<TriggerBackupRequest>,
+    ) -> Result<Response<TriggerBackupResponse>, Status> {
+        let req = request.into_inner();
+        let forge = if req.forge.trim().is_empty() {
+            "git"
+        } else {
+            req.forge.trim()
+        };
+        let repo_id = RepoId::new(forge, &req.org, &req.repo).map_err(|e| {
+            self.state
+                .metrics()
+                .record_grpc_request("TriggerBackup", "INVALID_ARGUMENT");
+            Status::invalid_argument(e.to_string())
+        })?;
+        let git_ref = if req.git_ref.trim().is_empty() {
+            None
+        } else {
+            Some(req.git_ref.trim())
+        };
+        match self.state.backups().backup_repo(&repo_id, git_ref).await {
+            Ok(manifest) => {
+                self.state.metrics().record_backup("manual", "ok");
+                self.state
+                    .metrics()
+                    .record_grpc_request("TriggerBackup", "OK");
+                Ok(Response::new(TriggerBackupResponse {
+                    manifest: Some(backup_manifest_to_proto(manifest)),
+                }))
+            }
+            Err(err) => {
+                self.state.metrics().record_backup("manual", "error");
+                let status = match &err {
+                    DepotError::InvalidRepoId(_) | DepotError::Backup(_) => {
+                        Status::invalid_argument(err.to_string())
+                    }
+                    DepotError::NotFound(_) => Status::not_found(err.to_string()),
+                    _ => Status::internal(err.to_string()),
+                };
+                self.state
+                    .metrics()
+                    .record_grpc_request("TriggerBackup", &format!("{:?}", status.code()));
+                Err(status)
+            }
+        }
+    }
+
+    async fn list_backups(
+        &self,
+        request: Request<ListBackupsRequest>,
+    ) -> Result<Response<ListBackupsResponse>, Status> {
+        let req = request.into_inner();
+        let org = (!req.org_filter.trim().is_empty()).then_some(req.org_filter.trim());
+        let repo = (!req.repo_filter.trim().is_empty()).then_some(req.repo_filter.trim());
+        match self.state.backups().list_backups(org, repo).await {
+            Ok(backups) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("ListBackups", "OK");
+                Ok(Response::new(ListBackupsResponse {
+                    backups: backups.into_iter().map(backup_manifest_to_proto).collect(),
+                }))
+            }
+            Err(err) => {
+                let status = match &err {
+                    DepotError::InvalidRepoId(_) | DepotError::Backup(_) => {
+                        Status::invalid_argument(err.to_string())
+                    }
+                    _ => Status::internal(err.to_string()),
+                };
+                self.state
+                    .metrics()
+                    .record_grpc_request("ListBackups", &format!("{:?}", status.code()));
+                Err(status)
+            }
+        }
+    }
+}
+
+fn backup_manifest_to_proto(m: BackupManifest) -> BackupManifestMsg {
+    BackupManifestMsg {
+        org: m.org,
+        repo: m.repo,
+        git_ref: m.git_ref,
+        timestamp: m.timestamp,
+        created_at: m.created_at.to_rfc3339(),
+        sha256: m.sha256,
+        size_bytes: m.size_bytes,
+        archive_key: m.archive_key,
+        manifest_key: m.manifest_key,
+        archive_etag: m.archive_etag,
+        archive_version_id: m.archive_version_id.unwrap_or_default(),
     }
 }

@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "acl_enabled": true,
+  "tokens": [
+    {
+      "token": "example-token-placeholder",
+      "principal": "ci-reader",
+      "role": "read_only",
+      "allowed_tools": ["depot_list_mirrors", "depot_list_worktrees"],
+      "allowed_repos": ["example-org/*"]
+    }
+  ]
+}

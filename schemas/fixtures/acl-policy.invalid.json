@@ -1,0 +1,12 @@
+{
+  "acl_enabled": true,
+  "tokens": [
+    {
+      "token": "",
+      "principal": "bad",
+      "role": "superadmin",
+      "allowed_tools": [],
+      "allowed_repos": []
+    }
+  ]
+}

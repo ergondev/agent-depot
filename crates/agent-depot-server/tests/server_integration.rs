@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use agent_depot::{Config, DepotClient, DepotError, RepoId, SyncMode, VERSION};
+use agent_depot::{Config, DepotError, DepotNodeClient, RepoId, SyncMode, VERSION};
 use agent_depot_server::DepotServer;
 use tokio::sync::oneshot;
 
@@ -38,7 +38,7 @@ async fn http_probes_metrics_status_and_grpc_end_to_end() {
     // Wait briefly for serve_with_shutdown to flip readiness to true.
     tokio::task::yield_now().await;
 
-    let mut client = DepotClient::connect(&http_url, &grpc_url)
+    let mut client = DepotNodeClient::connect(&http_url, &grpc_url)
         .await
         .expect("connect client");
 

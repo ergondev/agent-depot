@@ -29,6 +29,7 @@ pub struct Metrics {
     lfs_bytes_total: IntCounterVec,
     worktrees_active: IntGauge,
     worktree_ops_total: IntCounterVec,
+    mcp_requests_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -213,6 +214,15 @@ impl Metrics {
         )?;
         registry.register(Box::new(worktree_ops_total.clone()))?;
 
+        let mcp_requests_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_mcp_requests_total",
+                "Total number of stateless MCP requests handled by agent-depot",
+            ),
+            &["method", "tool", "result"],
+        )?;
+        registry.register(Box::new(mcp_requests_total.clone()))?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -236,6 +246,7 @@ impl Metrics {
             lfs_bytes_total,
             worktrees_active,
             worktree_ops_total,
+            mcp_requests_total,
         })
     }
 
@@ -363,6 +374,13 @@ impl Metrics {
     pub fn record_worktree_op(&self, operation: &str, result: &str) {
         self.worktree_ops_total
             .with_label_values(&[operation, result])
+            .inc();
+    }
+
+    /// Increment the stateless MCP request counter.
+    pub fn record_mcp_request(&self, method: &str, tool: &str, result: &str) {
+        self.mcp_requests_total
+            .with_label_values(&[method, tool, result])
             .inc();
     }
     /// Encode all registered metrics in Prometheus text exposition format.

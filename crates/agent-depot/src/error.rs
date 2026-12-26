@@ -51,6 +51,18 @@ pub enum DepotError {
     #[error("lfs error: {0}")]
     Lfs(String),
 
+    /// MCP protocol or ACL denial error.
+    #[error("mcp error: {0}")]
+    Mcp(String),
+
+    /// Authorization denied by policy.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    /// Authentication required or invalid credentials.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
     /// Underlying I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
