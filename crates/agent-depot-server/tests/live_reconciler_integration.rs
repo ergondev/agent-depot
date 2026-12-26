@@ -272,14 +272,21 @@ async fn signed_github_push_webhook_syncs_mirror_base_favicon_and_metrics() {
 
     assert_eq!(run_git(&base_path, &["rev-parse", "HEAD"]), sha2);
 
-    let metrics_text = client
-        .get(format!("{http_url}/metrics"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let metrics_text = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(resp) = client.get(format!("{http_url}/metrics")).send().await
+                && let Ok(text) = resp.text().await
+                && text.contains(
+                    "agent_depot_reconcile_runs_total{result=\"ok\",trigger=\"webhook\"} 2",
+                )
+            {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("reconciler metrics updated after second webhook");
     assert!(metrics_text.contains("agent_depot_webhooks_total{event=\"push\",forge=\"github\"} 2"));
     assert!(
         metrics_text
