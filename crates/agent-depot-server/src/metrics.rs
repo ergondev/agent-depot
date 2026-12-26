@@ -27,6 +27,8 @@ pub struct Metrics {
     backups_total: IntCounterVec,
     lfs_requests_total: IntCounterVec,
     lfs_bytes_total: IntCounterVec,
+    worktrees_active: IntGauge,
+    worktree_ops_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -196,6 +198,21 @@ impl Metrics {
         )?;
         registry.register(Box::new(lfs_bytes_total.clone()))?;
 
+        let worktrees_active = IntGauge::new(
+            "agent_depot_worktrees_active",
+            "Current number of active task worktrees managed by this agent-depot node",
+        )?;
+        registry.register(Box::new(worktrees_active.clone()))?;
+
+        let worktree_ops_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_worktree_ops_total",
+                "Total number of task worktree lifecycle operations by operation and result",
+            ),
+            &["operation", "result"],
+        )?;
+        registry.register(Box::new(worktree_ops_total.clone()))?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -217,6 +234,8 @@ impl Metrics {
             backups_total,
             lfs_requests_total,
             lfs_bytes_total,
+            worktrees_active,
+            worktree_ops_total,
         })
     }
 
@@ -335,6 +354,17 @@ impl Metrics {
             .inc_by(bytes);
     }
 
+    /// Update the gauge tracking active task worktrees.
+    pub fn set_worktrees_active(&self, count: usize) {
+        self.worktrees_active.set(count as i64);
+    }
+
+    /// Increment the worktree lifecycle operation counter.
+    pub fn record_worktree_op(&self, operation: &str, result: &str) {
+        self.worktree_ops_total
+            .with_label_values(&[operation, result])
+            .inc();
+    }
     /// Encode all registered metrics in Prometheus text exposition format.
     pub fn render_text(&self) -> Result<String, prometheus::Error> {
         let encoder = TextEncoder::new();

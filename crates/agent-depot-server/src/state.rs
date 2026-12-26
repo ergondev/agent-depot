@@ -7,7 +7,8 @@ use tokio::sync::Notify;
 
 use agent_depot::{
     BackupManager, CargoSparseCache, Config, IconStore, LfsStore, MirrorManager, NodeStatus,
-    NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION, build_object_store,
+    NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION, WorktreeManager,
+    build_object_store,
 };
 
 use crate::metrics::Metrics;
@@ -28,6 +29,7 @@ struct AppStateInner {
     grpc_addr: SocketAddr,
     metrics: Metrics,
     mirrors: MirrorManager,
+    worktrees: WorktreeManager,
     cargo_cache: CargoSparseCache,
     npm_cache: NpmCache,
     oci_cache: OciCache,
@@ -69,6 +71,7 @@ impl AppState {
         let metrics = Metrics::new(&config.node.id, VERSION, &sync_mode)?;
         metrics.set_ready(false);
         let mirrors = MirrorManager::from_storage_config(&config.storage);
+        let worktrees = WorktreeManager::from_storage_config(&config.storage);
         let cargo_cache = CargoSparseCache::new(
             &config.storage.cache_dir,
             config.cache.cargo.upstream_index_url.clone(),
@@ -116,6 +119,7 @@ impl AppState {
                 grpc_addr,
                 metrics,
                 mirrors,
+                worktrees,
                 cargo_cache,
                 npm_cache,
                 oci_cache,
@@ -154,6 +158,11 @@ impl AppState {
     /// Borrow the bare git mirror and `.base` manager.
     pub fn mirrors(&self) -> &MirrorManager {
         &self.inner.mirrors
+    }
+
+    /// Borrow the task worktree lifecycle manager.
+    pub fn worktrees(&self) -> &WorktreeManager {
+        &self.inner.worktrees
     }
 
     /// Borrow the Cargo sparse registry pull-through cache.

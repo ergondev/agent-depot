@@ -15,6 +15,7 @@ pub mod lfs;
 pub mod mirrors;
 pub mod s3;
 pub mod traits;
+pub mod worktrees;
 
 pub use backup::{BackupManager, BackupManifest};
 pub use cache::{
@@ -53,6 +54,10 @@ pub use s3::{
     normalize_object_key, sign_s3_request,
 };
 pub use traits::CacheBackend;
+pub use worktrees::{
+    CreateWorktreeParams, FinishWorktreeResult, SkippedWorktree, SweepReport, SweptWorktree,
+    WorktreeInfo, WorktreeManager,
+};
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

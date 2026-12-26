@@ -11,6 +11,7 @@ pub mod mirrors_service;
 pub mod reconciler;
 pub mod state;
 pub mod webhooks;
+pub mod worktrees_service;
 
 use std::future::Future;
 use std::net::SocketAddr;
