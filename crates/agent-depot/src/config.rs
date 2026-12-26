@@ -1,9 +1,13 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::{DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL};
+use crate::cache::{
+    DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL, DEFAULT_NPM_REGISTRY_URL,
+    DEFAULT_OCI_REGISTRY_URL,
+};
 use crate::domain::SyncMode;
 use crate::error::{DepotError, Result};
 
@@ -187,6 +191,10 @@ pub struct CacheConfig {
     pub max_bytes: Option<u64>,
     /// Cargo sparse registry pull-through cache configuration.
     pub cargo: CargoCacheConfig,
+    /// npm registry pull-through cache configuration.
+    pub npm: NpmCacheConfig,
+    /// OCI Distribution Spec v2 pull-through cache configuration.
+    pub oci: OciCacheConfig,
 }
 
 /// Cargo sparse registry cache configuration.
@@ -204,6 +212,41 @@ impl Default for CargoCacheConfig {
         Self {
             upstream_index_url: DEFAULT_CARGO_INDEX_URL.to_string(),
             upstream_download_url: DEFAULT_CARGO_DOWNLOAD_URL.to_string(),
+        }
+    }
+}
+
+/// npm registry pull-through cache configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NpmCacheConfig {
+    /// Upstream npm registry base URL.
+    pub upstream_registry_url: String,
+}
+
+impl Default for NpmCacheConfig {
+    fn default() -> Self {
+        Self {
+            upstream_registry_url: DEFAULT_NPM_REGISTRY_URL.to_string(),
+        }
+    }
+}
+
+/// OCI Distribution Spec v2 pull-through cache configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OciCacheConfig {
+    /// Default upstream OCI registry base URL.
+    pub upstream_registry_url: String,
+    /// Optional map from registry hostname prefix (e.g. `ghcr.io`) to upstream base URL.
+    pub registry_mappings: HashMap<String, String>,
+}
+
+impl Default for OciCacheConfig {
+    fn default() -> Self {
+        Self {
+            upstream_registry_url: DEFAULT_OCI_REGISTRY_URL.to_string(),
+            registry_mappings: HashMap::new(),
         }
     }
 }
@@ -336,6 +379,12 @@ impl Config {
         }
         if let Some(url) = get_var("AGENT_DEPOT_CARGO_DOWNLOAD_URL") {
             self.cache.cargo.upstream_download_url = url;
+        }
+        if let Some(url) = get_var("AGENT_DEPOT_NPM_REGISTRY_URL") {
+            self.cache.npm.upstream_registry_url = url;
+        }
+        if let Some(url) = get_var("AGENT_DEPOT_OCI_REGISTRY_URL") {
+            self.cache.oci.upstream_registry_url = url;
         }
         if let Some(max_bytes) = get_var("AGENT_DEPOT_CACHE_MAX_BYTES") {
             self.cache.max_bytes = if max_bytes.trim().is_empty() {

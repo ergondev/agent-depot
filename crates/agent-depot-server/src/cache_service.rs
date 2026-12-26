@@ -1,11 +1,16 @@
-use agent_depot::{CACHE_BACKEND_CARGO, CacheBackend, CacheFetchResponse, DepotError};
-use axum::extract::{Path, State};
-use axum::http::header::{CONTENT_TYPE, ETAG, HOST};
+use agent_depot::{
+    CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM, CACHE_BACKEND_OCI, CacheBackend, CacheFetchResponse,
+    CacheStats, DOCKER_CONTENT_DIGEST_HEADER, DOCKER_DISTRIBUTION_API_VERSION_HEADER, DepotError,
+    OciFetchResponse,
+};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
 
@@ -16,6 +21,16 @@ struct ErrorBody {
     error: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TarballQuery {
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EvictRequest {
+    max_bytes: Option<u64>,
+}
+
 /// Build the HTTP sub-router for pull-through cache endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -24,7 +39,17 @@ pub fn routes() -> Router<AppState> {
             "/cache/cargo/crates/{crate_name}/{version}/download",
             get(cargo_crate_download_http),
         )
+        .route("/cache/npm/tarballs/{*path}", get(npm_tarball_http))
+        .route("/cache/npm/{package}", get(npm_packument_http))
+        .route(
+            "/cache/npm/{scope}/{package}",
+            get(npm_scoped_packument_http),
+        )
+        .route("/cache/oci/v2/", get(oci_v2_ping_http))
+        .route("/cache/oci/v2", get(oci_v2_ping_http))
+        .route("/cache/oci/v2/{*path}", get(oci_v2_dispatch_http))
         .route("/v1/cache/stats", get(cache_stats_http))
+        .route("/v1/cache/evict", post(cache_evict_http))
 }
 
 async fn cargo_index_http(
@@ -35,7 +60,7 @@ async fn cargo_index_http(
     let base_url = request_base_url(&headers, &state);
     match state.cargo_cache().fetch_index(&path, &base_url).await {
         Ok(fetched) => {
-            record_fetch_metrics(&state, &fetched).await;
+            record_fetch_metrics(&state, CACHE_BACKEND_CARGO, &fetched).await;
             let default_ct = if path == "config.json" {
                 "application/json"
             } else {
@@ -58,7 +83,7 @@ async fn cargo_crate_download_http(
 ) -> Response {
     match state.cargo_cache().fetch_crate(&crate_name, &version).await {
         Ok(fetched) => {
-            record_fetch_metrics(&state, &fetched).await;
+            record_fetch_metrics(&state, CACHE_BACKEND_CARGO, &fetched).await;
             build_cache_response(fetched, "application/gzip")
         }
         Err(err) => {
@@ -70,24 +95,206 @@ async fn cargo_crate_download_http(
     }
 }
 
+async fn npm_packument_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(package): Path<String>,
+) -> Response {
+    let base_url = request_base_url(&headers, &state);
+    serve_npm_packument(&state, &package, &base_url).await
+}
+
+async fn npm_scoped_packument_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((scope, package)): Path<(String, String)>,
+) -> Response {
+    if !scope.starts_with('@') {
+        state
+            .metrics()
+            .record_cache_request(CACHE_BACKEND_NPM, "error");
+        return depot_error_to_http(DepotError::Cache(format!(
+            "invalid scoped npm package '{scope}/{package}'"
+        )));
+    }
+    let base_url = request_base_url(&headers, &state);
+    let combined = format!("{scope}/{package}");
+    serve_npm_packument(&state, &combined, &base_url).await
+}
+
+async fn serve_npm_packument(state: &AppState, package: &str, base_url: &str) -> Response {
+    match state.npm_cache().fetch_packument(package, base_url).await {
+        Ok(fetched) => {
+            record_fetch_metrics(state, CACHE_BACKEND_NPM, &fetched).await;
+            build_cache_response(fetched, "application/json")
+        }
+        Err(err) => {
+            state
+                .metrics()
+                .record_cache_request(CACHE_BACKEND_NPM, "error");
+            depot_error_to_http(err)
+        }
+    }
+}
+
+async fn npm_tarball_http(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    Query(query): Query<TarballQuery>,
+) -> Response {
+    match state
+        .npm_cache()
+        .fetch_tarball(&path, query.sha256.as_deref())
+        .await
+    {
+        Ok(fetched) => {
+            record_fetch_metrics(&state, CACHE_BACKEND_NPM, &fetched).await;
+            build_cache_response(fetched, "application/gzip")
+        }
+        Err(err) => {
+            state
+                .metrics()
+                .record_cache_request(CACHE_BACKEND_NPM, "error");
+            depot_error_to_http(err)
+        }
+    }
+}
+
+async fn oci_v2_ping_http() -> Response {
+    let mut resp = (StatusCode::OK, Json(serde_json::json!({}))).into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static(DOCKER_DISTRIBUTION_API_VERSION_HEADER),
+        HeaderValue::from_static("registry/2.0"),
+    );
+    resp
+}
+
+async fn oci_v2_dispatch_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    if let Some((name, reference)) = split_oci_path(&path, "/manifests/") {
+        let accept = headers.get(ACCEPT).and_then(|v| v.to_str().ok());
+        return match state
+            .oci_cache()
+            .fetch_manifest(name, reference, accept)
+            .await
+        {
+            Ok(fetched) => {
+                record_fetch_metrics(&state, CACHE_BACKEND_OCI, &fetched.fetch).await;
+                build_oci_response(fetched, "application/vnd.oci.image.manifest.v1+json")
+            }
+            Err(err) => {
+                state
+                    .metrics()
+                    .record_cache_request(CACHE_BACKEND_OCI, "error");
+                depot_error_to_http(err)
+            }
+        };
+    }
+
+    if let Some((name, digest)) = split_oci_path(&path, "/blobs/") {
+        return match state.oci_cache().fetch_blob(name, digest).await {
+            Ok(fetched) => {
+                record_fetch_metrics(&state, CACHE_BACKEND_OCI, &fetched.fetch).await;
+                build_oci_response(fetched, "application/octet-stream")
+            }
+            Err(err) => {
+                state
+                    .metrics()
+                    .record_cache_request(CACHE_BACKEND_OCI, "error");
+                depot_error_to_http(err)
+            }
+        };
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorBody {
+            error: format!("unknown OCI v2 path '/v2/{path}'"),
+        }),
+    )
+        .into_response()
+}
+
+fn split_oci_path<'a>(path: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
+    let idx = path.rfind(marker)?;
+    let name = &path[..idx];
+    let tail = &path[idx + marker.len()..];
+    if name.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some((name, tail))
+}
+
 async fn cache_stats_http(State(state): State<AppState>) -> Response {
-    match state.cargo_cache().stats().await {
-        Ok(stats) => {
-            state.metrics().set_cache_stored_bytes(stats.stored_bytes);
-            (StatusCode::OK, Json(stats)).into_response()
+    let cargo = match state.cargo_cache().stats().await {
+        Ok(s) => s,
+        Err(err) => return depot_error_to_http(err),
+    };
+    let npm = match state.npm_cache().stats().await {
+        Ok(s) => s,
+        Err(err) => return depot_error_to_http(err),
+    };
+    let oci = match state.oci_cache().stats().await {
+        Ok(s) => s,
+        Err(err) => return depot_error_to_http(err),
+    };
+
+    let combined = CacheStats {
+        entries: cargo.entries,
+        stored_bytes: cargo.stored_bytes,
+        hits: cargo.hits + npm.hits + oci.hits,
+        misses: cargo.misses + npm.misses + oci.misses,
+        revalidated: cargo.revalidated + npm.revalidated + oci.revalidated,
+        stale: cargo.stale + npm.stale + oci.stale,
+        errors: cargo.errors + npm.errors + oci.errors,
+    };
+
+    state
+        .metrics()
+        .set_cache_stored_bytes(combined.stored_bytes);
+    (StatusCode::OK, Json(combined)).into_response()
+}
+
+async fn cache_evict_http(State(state): State<AppState>, body: Bytes) -> Response {
+    let max_bytes = if body.is_empty() {
+        state.config().cache.max_bytes
+    } else {
+        match serde_json::from_slice::<EvictRequest>(&body) {
+            Ok(req) => req.max_bytes.or(state.config().cache.max_bytes),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: format!("invalid evict request body: {err}"),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    match state.cargo_cache().store().evict_lru(max_bytes).await {
+        Ok(report) => {
+            state
+                .metrics()
+                .set_cache_stored_bytes(report.remaining_bytes);
+            (StatusCode::OK, Json(report)).into_response()
         }
         Err(err) => depot_error_to_http(err),
     }
 }
 
-async fn record_fetch_metrics(state: &AppState, fetched: &CacheFetchResponse) {
+async fn record_fetch_metrics(state: &AppState, backend: &str, fetched: &CacheFetchResponse) {
     state
         .metrics()
-        .record_cache_request(CACHE_BACKEND_CARGO, fetched.outcome.as_metric_label());
+        .record_cache_request(backend, fetched.outcome.as_metric_label());
     if let Some(duration) = fetched.upstream_duration_seconds {
         state
             .metrics()
-            .observe_cache_upstream_duration(CACHE_BACKEND_CARGO, duration);
+            .observe_cache_upstream_duration(backend, duration);
     }
     if let Ok((_, stored_bytes)) = state.cargo_cache().store().storage_usage().await {
         state.metrics().set_cache_stored_bytes(stored_bytes);
@@ -110,6 +317,24 @@ fn build_cache_response(fetched: CacheFetchResponse, default_content_type: &str)
     }
     if let Ok(val) = HeaderValue::from_str(fetched.outcome.as_metric_label()) {
         resp.headers_mut().insert(X_CACHE_HEADER, val);
+    }
+    resp
+}
+
+fn build_oci_response(fetched: OciFetchResponse, default_content_type: &str) -> Response {
+    let content_length = fetched.content_length;
+    let digest = fetched.docker_content_digest;
+    let mut resp = build_cache_response(fetched.fetch, default_content_type);
+    if let Ok(val) = HeaderValue::from_str(&digest) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(DOCKER_CONTENT_DIGEST_HEADER), val);
+    }
+    resp.headers_mut().insert(
+        HeaderName::from_static(DOCKER_DISTRIBUTION_API_VERSION_HEADER),
+        HeaderValue::from_static("registry/2.0"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&content_length.to_string()) {
+        resp.headers_mut().insert(CONTENT_LENGTH, val);
     }
     resp
 }
@@ -140,6 +365,9 @@ fn depot_error_to_http(err: DepotError) -> Response {
     let status = match &err {
         DepotError::NotFound(_) => StatusCode::NOT_FOUND,
         DepotError::Cache(msg) if msg.starts_with("invalid ") => StatusCode::BAD_REQUEST,
+        DepotError::Cache(msg) if msg.contains("digest verification failed") => {
+            StatusCode::BAD_GATEWAY
+        }
         DepotError::Http(_) | DepotError::HttpStatus { .. } => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };

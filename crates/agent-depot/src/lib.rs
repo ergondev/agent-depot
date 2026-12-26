@@ -14,13 +14,17 @@ pub mod mirrors;
 pub mod traits;
 
 pub use cache::{
-    CACHE_BACKEND_CARGO, CacheFetchResponse, CacheOutcome, CacheStats, CargoSparseCache,
-    DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL, DiskCacheStore, EvictionReport,
+    BearerChallenge, CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM, CACHE_BACKEND_OCI, CacheFetchResponse,
+    CacheOutcome, CacheStats, CargoSparseCache, DEFAULT_CARGO_DOWNLOAD_URL,
+    DEFAULT_CARGO_INDEX_URL, DEFAULT_NPM_REGISTRY_URL, DEFAULT_OCI_REGISTRY_URL,
+    DOCKER_CONTENT_DIGEST_HEADER, DOCKER_DISTRIBUTION_API_VERSION_HEADER, DiskCacheStore,
+    EvictionReport, NpmCache, OciCache, OciFetchResponse, normalize_package_name,
+    parse_bearer_challenge, parse_sha256_digest, rewrite_packument_tarballs,
 };
 pub use client::{DepotClient, DepotGrpcClient, DepotHttpClient, ProbeResponse};
 pub use config::{
     CacheConfig, CargoCacheConfig, Config, ForgeConfig, ForgeKind, LogFormat, NodeConfig,
-    ObservabilityConfig, ServerConfig, StorageConfig, SyncConfig,
+    NpmCacheConfig, ObservabilityConfig, OciCacheConfig, ServerConfig, StorageConfig, SyncConfig,
 };
 pub use domain::{CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
 pub use error::{DepotError, Result};

@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use agent_depot::{
-    CargoSparseCache, Config, IconStore, MirrorManager, NodeStatus, ProjectionConfig, VERSION,
+    CargoSparseCache, Config, IconStore, MirrorManager, NodeStatus, NpmCache, OciCache,
+    ProjectionConfig, VERSION,
 };
 
 use crate::metrics::Metrics;
@@ -26,6 +27,8 @@ struct AppStateInner {
     metrics: Metrics,
     mirrors: MirrorManager,
     cargo_cache: CargoSparseCache,
+    npm_cache: NpmCache,
+    oci_cache: OciCache,
     webhooks: WebhookRegistry,
     reconcile_queue: ReconcileQueue,
     icon_store: IconStore,
@@ -66,6 +69,17 @@ impl AppState {
             config.cache.cargo.upstream_download_url.clone(),
             config.cache.max_bytes,
         );
+        let npm_cache = NpmCache::new(
+            &config.storage.cache_dir,
+            config.cache.npm.upstream_registry_url.clone(),
+            config.cache.max_bytes,
+        );
+        let oci_cache = OciCache::new(
+            &config.storage.cache_dir,
+            config.cache.oci.upstream_registry_url.clone(),
+            config.cache.oci.registry_mappings.clone(),
+            config.cache.max_bytes,
+        );
 
         let projection = config.storage.icons_projection_dir.clone().map(|dir| {
             ProjectionConfig::new(dir)
@@ -87,6 +101,8 @@ impl AppState {
                 metrics,
                 mirrors,
                 cargo_cache,
+                npm_cache,
+                oci_cache,
                 webhooks,
                 reconcile_queue,
                 icon_store,
@@ -123,6 +139,16 @@ impl AppState {
     /// Borrow the Cargo sparse registry pull-through cache.
     pub fn cargo_cache(&self) -> &CargoSparseCache {
         &self.inner.cargo_cache
+    }
+
+    /// Borrow the npm registry pull-through cache.
+    pub fn npm_cache(&self) -> &NpmCache {
+        &self.inner.npm_cache
+    }
+
+    /// Borrow the OCI Distribution Spec v2 pull-through cache.
+    pub fn oci_cache(&self) -> &OciCache {
+        &self.inner.oci_cache
     }
 
     /// Borrow the configured webhook registry.
