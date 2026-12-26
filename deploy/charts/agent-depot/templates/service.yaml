@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agent-depot.fullname" . }}
+  labels:
+    {{- include "agent-depot.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+    - name: grpc
+      port: {{ .Values.service.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+    {{- if and .Values.mcp.enabled (gt (int .Values.mcp.separatePort) 0) }}
+    - name: mcp
+      port: {{ .Values.service.mcpPort | default .Values.mcp.separatePort }}
+      targetPort: mcp
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "agent-depot.selectorLabels" . | nindent 4 }}

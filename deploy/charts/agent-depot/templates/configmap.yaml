@@ -1,0 +1,117 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agent-depot.fullname" . }}
+  labels:
+    {{- include "agent-depot.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    [node]
+    id = {{ default (include "agent-depot.fullname" .) .Values.config.node.id | quote }}
+    {{- if .Values.config.node.region }}
+    region = {{ .Values.config.node.region | quote }}
+    {{- end }}
+
+    [server]
+    http_bind = {{ .Values.config.server.httpBind | quote }}
+    grpc_bind = {{ .Values.config.server.grpcBind | quote }}
+
+    [storage]
+    data_dir = {{ .Values.config.storage.dataDir | quote }}
+    mirrors_dir = {{ .Values.config.storage.mirrorsDir | quote }}
+    worktrees_dir = {{ .Values.config.storage.worktreesDir | quote }}
+    icons_dir = {{ .Values.config.storage.iconsDir | quote }}
+    {{- if .Values.config.storage.iconsProjectionDir }}
+    icons_projection_dir = {{ .Values.config.storage.iconsProjectionDir | quote }}
+    {{- end }}
+    {{- if .Values.config.storage.iconsProjectionTemplate }}
+    icons_projection_template = {{ .Values.config.storage.iconsProjectionTemplate | quote }}
+    {{- end }}
+    cache_dir = {{ .Values.config.storage.cacheDir | quote }}
+
+    [sync]
+    mode = {{ .Values.config.sync.mode | quote }}
+    {{- if .Values.config.sync.hubEndpoint }}
+    hub_endpoint = {{ .Values.config.sync.hubEndpoint | quote }}
+    {{- end }}
+    push_to_hub = {{ .Values.config.sync.pushToHub }}
+    {{- if .Values.config.sync.peers }}
+    peers = [{{ range $i, $peer := .Values.config.sync.peers }}{{ if $i }}, {{ end }}{{ $peer | quote }}{{ end }}]
+    {{- end }}
+    reconcile_interval_seconds = {{ .Values.config.sync.reconcileIntervalSeconds }}
+    reconcile_jitter_seconds = {{ .Values.config.sync.reconcileJitterSeconds }}
+
+    [observability]
+    log_level = {{ .Values.config.observability.logLevel | quote }}
+    log_format = {{ .Values.config.observability.logFormat | quote }}
+    metrics_enabled = {{ .Values.config.observability.metricsEnabled }}
+
+    [cache]
+    {{- if not (kindIs "invalid" .Values.config.cache.maxBytes) }}
+    max_bytes = {{ .Values.config.cache.maxBytes }}
+    {{- end }}
+
+    [cache.cargo]
+    upstream_index_url = {{ .Values.config.cache.cargo.upstreamIndexUrl | quote }}
+    upstream_download_url = {{ .Values.config.cache.cargo.upstreamDownloadUrl | quote }}
+
+    [cache.npm]
+    upstream_registry_url = {{ .Values.config.cache.npm.upstreamRegistryUrl | quote }}
+
+    [cache.oci]
+    upstream_registry_url = {{ .Values.config.cache.oci.upstreamRegistryUrl | quote }}
+    {{- if .Values.config.cache.oci.registryMappings }}
+
+    [cache.oci.registry_mappings]
+    {{- range $k, $v := .Values.config.cache.oci.registryMappings }}
+    {{ $k | quote }} = {{ $v | quote }}
+    {{- end }}
+    {{- end }}
+
+    [object_store]
+    {{- if .Values.config.objectStore.endpointUrl }}
+    endpoint_url = {{ .Values.config.objectStore.endpointUrl | quote }}
+    {{- end }}
+    region = {{ .Values.config.objectStore.region | quote }}
+    bucket = {{ .Values.config.objectStore.bucket | quote }}
+    prefix = {{ .Values.config.objectStore.prefix | quote }}
+    path_style = {{ .Values.config.objectStore.pathStyle }}
+    {{- if .Values.config.objectStore.localDir }}
+    local_dir = {{ .Values.config.objectStore.localDir | quote }}
+    {{- end }}
+
+    [backup]
+    enabled = {{ .Values.config.backup.enabled }}
+    interval_seconds = {{ .Values.config.backup.intervalSeconds }}
+    default_ref = {{ .Values.config.backup.defaultRef | quote }}
+
+    [lfs]
+    enabled = {{ .Values.config.lfs.enabled }}
+    {{- if not (kindIs "invalid" .Values.config.lfs.maxObjectBytes) }}
+    max_object_bytes = {{ .Values.config.lfs.maxObjectBytes }}
+    {{- end }}
+    {{- range .Values.config.forges }}
+
+    [[forges]]
+    name = {{ .name | quote }}
+    kind = {{ default "git_hub" .kind | quote }}
+    api_url = {{ .api_url | quote }}
+    {{- if .token_env }}
+    token_env = {{ .token_env | quote }}
+    {{- end }}
+    {{- if .webhook_secret_env }}
+    webhook_secret_env = {{ .webhook_secret_env | quote }}
+    {{- end }}
+    {{- if .app_id }}
+    app_id = {{ .app_id }}
+    {{- end }}
+    {{- if .installation_id }}
+    installation_id = {{ .installation_id }}
+    {{- end }}
+    {{- if .private_key_env }}
+    private_key_env = {{ .private_key_env | quote }}
+    {{- end }}
+    {{- if .orgs }}
+    orgs = [{{ range $i, $org := .orgs }}{{ if $i }}, {{ end }}{{ $org | quote }}{{ end }}]
+    {{- end }}
+    {{- end }}

@@ -1,0 +1,23 @@
+apiVersion: v2
+name: agent-depot
+description: Event-driven mirror, cache, backup, Git LFS, worktree, and icon hub for git repos, packages, and OCI images.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/ergondev/agent-depot
+sources:
+  - https://github.com/ergondev/agent-depot
+keywords:
+  - git
+  - mirror
+  - cache
+  - cargo
+  - npm
+  - oci
+  - lfs
+  - backup
+  - icons
+  - mcp
+maintainers:
+  - name: ergondev
+    url: https://github.com/ergondev/agent-depot
