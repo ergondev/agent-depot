@@ -233,8 +233,13 @@ impl DepotServer {
                 .map_err(DepotError::from)
         };
 
-        let (http_res, grpc_res, (), (), ()) =
-            tokio::join!(http_fut, grpc_fut, reconciler_fut, peer_sync_fut, backup_fut);
+        let (http_res, grpc_res, (), (), ()) = tokio::join!(
+            http_fut,
+            grpc_fut,
+            reconciler_fut,
+            peer_sync_fut,
+            backup_fut
+        );
         coordinator.abort();
 
         http_res?;
