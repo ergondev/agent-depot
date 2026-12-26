@@ -9,6 +9,10 @@ service DepotService {
   rpc GetIconManifest(GetIconManifestRequest) returns (GetIconManifestResponse);
   rpc GetIconBlob(GetIconBlobRequest) returns (GetIconBlobResponse);
   rpc SyncPeers(SyncPeersRequest) returns (SyncPeersResponse);
+  rpc CreateWorktree(CreateWorktreeRequest) returns (CreateWorktreeResponse);
+  rpc ListWorktrees(ListWorktreesRequest) returns (ListWorktreesResponse);
+  rpc FinishWorktree(FinishWorktreeRequest) returns (FinishWorktreeResponse);
+  rpc SweepWorktrees(SweepWorktreesRequest) returns (SweepWorktreesResponse);
 }
 
 message GetStatusRequest {}
@@ -96,4 +100,75 @@ message SyncPeersRequest {
 message SyncPeersResponse {
   repeated PeerInfo peers = 1;
   bool accepted = 2;
+}
+
+message WorktreeInfo {
+  string org = 1;
+  string repo = 2;
+  string task = 3;
+  string path = 4;
+  string branch = 5;
+  string head_sha = 6;
+  bool dirty = 7;
+  uint64 age_secs = 8;
+}
+
+message CreateWorktreeRequest {
+  string org = 1;
+  string repo = 2;
+  string task = 3;
+  string branch = 4;
+  string base_ref = 5;
+}
+
+message CreateWorktreeResponse {
+  WorktreeInfo worktree = 1;
+}
+
+message ListWorktreesRequest {
+  string org_filter = 1;
+  string repo_filter = 2;
+}
+
+message ListWorktreesResponse {
+  repeated WorktreeInfo worktrees = 1;
+}
+
+message FinishWorktreeRequest {
+  string org = 1;
+  string repo = 2;
+  string task = 3;
+  bool force = 4;
+}
+
+message FinishWorktreeResponse {
+  bool removed = 1;
+  string message = 2;
+}
+
+message SweptWorktree {
+  string org = 1;
+  string repo = 2;
+  string task = 3;
+  string path = 4;
+  string reason = 5;
+}
+
+message SkippedWorktree {
+  string org = 1;
+  string repo = 2;
+  string task = 3;
+  string path = 4;
+  string reason = 5;
+}
+
+message SweepWorktreesRequest {
+  uint64 max_age_secs = 1;
+  bool dry_run = 2;
+}
+
+message SweepWorktreesResponse {
+  bool dry_run = 1;
+  repeated SweptWorktree swept = 2;
+  repeated SkippedWorktree skipped = 3;
 }

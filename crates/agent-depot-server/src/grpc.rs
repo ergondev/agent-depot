@@ -1,8 +1,10 @@
 use agent_depot_proto::v1::depot_service_server::{DepotService, DepotServiceServer};
 use agent_depot_proto::v1::{
+    CreateWorktreeRequest, CreateWorktreeResponse, FinishWorktreeRequest, FinishWorktreeResponse,
     GetIconBlobRequest, GetIconBlobResponse, GetIconManifestRequest, GetIconManifestResponse,
-    GetStatusRequest, GetStatusResponse, ListMirrorsRequest, ListMirrorsResponse, SyncPeersRequest,
-    SyncPeersResponse, TriggerMirrorSyncRequest, TriggerMirrorSyncResponse,
+    GetStatusRequest, GetStatusResponse, ListMirrorsRequest, ListMirrorsResponse,
+    ListWorktreesRequest, ListWorktreesResponse, SweepWorktreesRequest, SweepWorktreesResponse,
+    SyncPeersRequest, SyncPeersResponse, TriggerMirrorSyncRequest, TriggerMirrorSyncResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -11,6 +13,7 @@ use crate::icons_service::{
 };
 use crate::mirrors_service;
 use crate::state::AppState;
+use crate::worktrees_service;
 
 /// gRPC implementation of `agent_depot.v1.DepotService`.
 #[derive(Clone)]
@@ -123,5 +126,45 @@ impl DepotService for DepotGrpcService {
                 Err(*status)
             }
         }
+    }
+
+    async fn create_worktree(
+        &self,
+        request: Request<CreateWorktreeRequest>,
+    ) -> Result<Response<CreateWorktreeResponse>, Status> {
+        let resp = worktrees_service::create_worktree_grpc(&self.state, request.into_inner())
+            .await
+            .map_err(|err| *err)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn list_worktrees(
+        &self,
+        request: Request<ListWorktreesRequest>,
+    ) -> Result<Response<ListWorktreesResponse>, Status> {
+        let resp = worktrees_service::list_worktrees_grpc(&self.state, request.into_inner())
+            .await
+            .map_err(|err| *err)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn finish_worktree(
+        &self,
+        request: Request<FinishWorktreeRequest>,
+    ) -> Result<Response<FinishWorktreeResponse>, Status> {
+        let resp = worktrees_service::finish_worktree_grpc(&self.state, request.into_inner())
+            .await
+            .map_err(|err| *err)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn sweep_worktrees(
+        &self,
+        request: Request<SweepWorktreesRequest>,
+    ) -> Result<Response<SweepWorktreesResponse>, Status> {
+        let resp = worktrees_service::sweep_worktrees_grpc(&self.state, request.into_inner())
+            .await
+            .map_err(|err| *err)?;
+        Ok(Response::new(resp))
     }
 }

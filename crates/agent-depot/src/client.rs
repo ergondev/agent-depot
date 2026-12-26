@@ -1,14 +1,17 @@
 use agent_depot_proto::v1::depot_service_client::DepotServiceClient;
 use agent_depot_proto::v1::{
+    CreateWorktreeRequest, CreateWorktreeResponse, FinishWorktreeRequest, FinishWorktreeResponse,
     GetIconBlobRequest, GetIconBlobResponse, GetIconManifestRequest, GetIconManifestResponse,
-    GetStatusRequest, GetStatusResponse, ListMirrorsRequest, ListMirrorsResponse, SyncPeersRequest,
-    SyncPeersResponse, TriggerMirrorSyncRequest, TriggerMirrorSyncResponse,
+    GetStatusRequest, GetStatusResponse, ListMirrorsRequest, ListMirrorsResponse,
+    ListWorktreesRequest, ListWorktreesResponse, SweepWorktreesRequest, SweepWorktreesResponse,
+    SyncPeersRequest, SyncPeersResponse, TriggerMirrorSyncRequest, TriggerMirrorSyncResponse,
 };
 use serde::{Deserialize, Serialize};
 use tonic::transport::Channel;
 
 use crate::domain::{NodeStatus, RepoId, SyncMode};
 use crate::error::{DepotError, Result};
+use crate::worktrees::{CreateWorktreeParams, FinishWorktreeResult, SweepReport, WorktreeInfo};
 
 /// JSON payload returned by `/healthz` and `/readyz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +104,108 @@ impl DepotHttpClient {
         let resp = self
             .http
             .get(format!("{}/v1/status", self.base_url))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Query `GET /v1/worktrees`.
+    pub async fn list_worktrees(
+        &self,
+        org_filter: Option<&str>,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<WorktreeInfo>> {
+        let mut req = self.http.get(format!("{}/v1/worktrees", self.base_url));
+        if let Some(org) = org_filter.filter(|s| !s.is_empty()) {
+            req = req.query(&[("org", org)]);
+        }
+        if let Some(repo) = repo_filter.filter(|s| !s.is_empty()) {
+            req = req.query(&[("repo", repo)]);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            worktrees: Vec<WorktreeInfo>,
+        }
+        Ok(resp.json::<Envelope>().await?.worktrees)
+    }
+
+    /// Call `POST /v1/worktrees`.
+    pub async fn create_worktree(&self, params: &CreateWorktreeParams) -> Result<WorktreeInfo> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/worktrees", self.base_url))
+            .json(params)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `DELETE /v1/worktrees/{org}/{task}/{repo}`.
+    pub async fn finish_worktree(
+        &self,
+        org: &str,
+        task: &str,
+        repo: &str,
+        force: bool,
+    ) -> Result<FinishWorktreeResult> {
+        let mut req = self.http.delete(format!(
+            "{}/v1/worktrees/{org}/{task}/{repo}",
+            self.base_url
+        ));
+        if force {
+            req = req.query(&[("force", "true")]);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `POST /v1/worktrees/sweep`.
+    pub async fn sweep_worktrees(&self, max_age_secs: u64, dry_run: bool) -> Result<SweepReport> {
+        #[derive(Serialize)]
+        struct SweepBody {
+            max_age_secs: u64,
+            dry_run: bool,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/v1/worktrees/sweep", self.base_url))
+            .json(&SweepBody {
+                max_age_secs,
+                dry_run,
+            })
             .send()
             .await?;
         let status = resp.status();
@@ -221,6 +326,80 @@ impl DepotGrpcClient {
             .sync_peers(SyncPeersRequest {
                 peer_ids,
                 full_resync,
+            })
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Call `DepotService::CreateWorktree`.
+    pub async fn create_worktree(
+        &mut self,
+        params: &CreateWorktreeParams,
+    ) -> Result<CreateWorktreeResponse> {
+        let resp = self
+            .inner
+            .create_worktree(CreateWorktreeRequest {
+                org: params.org.clone(),
+                repo: params.repo.clone(),
+                task: params.task.clone(),
+                branch: params.branch.clone(),
+                base_ref: params.base_ref.clone(),
+            })
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Call `DepotService::ListWorktrees`.
+    pub async fn list_worktrees(
+        &mut self,
+        org_filter: Option<String>,
+        repo_filter: Option<String>,
+    ) -> Result<ListWorktreesResponse> {
+        let resp = self
+            .inner
+            .list_worktrees(ListWorktreesRequest {
+                org_filter: org_filter.unwrap_or_default(),
+                repo_filter: repo_filter.unwrap_or_default(),
+            })
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Call `DepotService::FinishWorktree`.
+    pub async fn finish_worktree(
+        &mut self,
+        org: impl Into<String>,
+        repo: impl Into<String>,
+        task: impl Into<String>,
+        force: bool,
+    ) -> Result<FinishWorktreeResponse> {
+        let resp = self
+            .inner
+            .finish_worktree(FinishWorktreeRequest {
+                org: org.into(),
+                repo: repo.into(),
+                task: task.into(),
+                force,
+            })
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Call `DepotService::SweepWorktrees`.
+    pub async fn sweep_worktrees(
+        &mut self,
+        max_age_secs: u64,
+        dry_run: bool,
+    ) -> Result<SweepWorktreesResponse> {
+        let resp = self
+            .inner
+            .sweep_worktrees(SweepWorktreesRequest {
+                max_age_secs,
+                dry_run,
             })
             .await?
             .into_inner();
