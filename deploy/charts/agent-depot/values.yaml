@@ -1,0 +1,232 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/ergondev/agent-depot
+  pullPolicy: IfNotPresent
+  # Defaults to Chart.appVersion when empty.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/path: /metrics
+  prometheus.io/port: "8080"
+
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  capabilities:
+    drop:
+      - ALL
+
+terminationGracePeriodSeconds: 30
+
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+service:
+  type: ClusterIP
+  httpPort: 8080
+  grpcPort: 9090
+  # Optional separate MCP port when mcp.enabled is true and mcp.separatePort is set.
+  mcpPort: 0
+  annotations: {}
+
+config:
+  node:
+    id: ""
+    region: ""
+  server:
+    httpBind: "0.0.0.0:8080"
+    grpcBind: "0.0.0.0:9090"
+  storage:
+    dataDir: /var/lib/agent-depot
+    mirrorsDir: /var/lib/agent-depot/mirrors
+    worktreesDir: /var/lib/agent-depot/worktrees
+    iconsDir: /var/lib/agent-depot/icons
+    iconsProjectionDir: ""
+    iconsProjectionTemplate: ""
+    cacheDir: /var/lib/agent-depot/cache
+  sync:
+    mode: standalone
+    hubEndpoint: ""
+    pushToHub: false
+    peers: []
+    reconcileIntervalSeconds: 300
+    reconcileJitterSeconds: 30
+  forges: []
+  # Example forge entry:
+  # - name: github
+  #   kind: git_hub
+  #   api_url: https://api.github.com
+  #   token_env: GITHUB_TOKEN
+  #   webhook_secret_env: GITHUB_WEBHOOK_SECRET
+  #   app_id: 12345
+  #   installation_id: 67890
+  #   private_key_env: GITHUB_APP_PRIVATE_KEY
+  #   orgs:
+  #     - example-org
+  observability:
+    logLevel: info
+    logFormat: json
+    metricsEnabled: true
+  cache:
+    maxBytes: null
+    cargo:
+      upstreamIndexUrl: https://index.crates.io/
+      upstreamDownloadUrl: https://static.crates.io/crates/{crate}/{crate}-{version}.crate
+    npm:
+      upstreamRegistryUrl: https://registry.npmjs.org
+    oci:
+      upstreamRegistryUrl: https://registry-1.docker.io
+      registryMappings: {}
+  objectStore:
+    endpointUrl: ""
+    region: us-east-1
+    bucket: agent-depot
+    prefix: ""
+    pathStyle: true
+    localDir: ""
+  backup:
+    enabled: false
+    intervalSeconds: 0
+    defaultRef: HEAD
+  lfs:
+    enabled: true
+    maxObjectBytes: null
+
+# Optional stateless Streamable HTTP MCP endpoint configuration (POST /mcp).
+# Credentials and ACL tokens must be supplied via existingSecret below.
+mcp:
+  enabled: false
+  path: /mcp
+  # Optional dedicated port if exposing MCP on a separate listener.
+  separatePort: 0
+
+# Reference an existing Kubernetes Secret for sensitive credentials.
+# Never commit secret values into values.yaml.
+secrets:
+  existingSecret: ""
+  # Map environment variable names inside the container to keys inside existingSecret.
+  # Uncomment and set keys matching your Secret object.
+  env: {}
+  #   GITHUB_TOKEN: github-token
+  #   GITHUB_WEBHOOK_SECRET: github-webhook-secret
+  #   GITHUB_APP_PRIVATE_KEY: github-app-private-key
+  #   GITLAB_WEBHOOK_SECRET: gitlab-webhook-secret
+  #   AGENT_DEPOT_S3_ACCESS_KEY_ID: s3-access-key-id
+  #   AGENT_DEPOT_S3_SECRET_ACCESS_KEY: s3-secret-access-key
+  #   AGENT_DEPOT_MCP_TOKENS: mcp-tokens
+
+# Additional non-secret environment variables.
+extraEnv: []
+
+# Additional envFrom references (ConfigMaps or Secrets).
+extraEnvFrom: []
+
+# Additional CLI arguments appended after `serve --config /etc/agent-depot/config.toml`.
+extraArgs: []
+
+persistence:
+  enabled: false
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 50Gi
+  mountPath: /var/lib/agent-depot
+  existingClaim: ""
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 2
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 12
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 15
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+lifecycle:
+  preStop:
+    exec:
+      command:
+        - /bin/sh
+        - -c
+        - sleep 5
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  path: /metrics
+  labels: {}
+  annotations: {}
+  metricRelabelings: []
+  relabelings: []
+
+networkPolicy:
+  enabled: false
+  ingress: []
+  egress: []
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+  # maxUnavailable: 1
+
+nodeSelector: {}
+
+tolerations: []
+
+affinity: {}
+
+topologySpreadConstraints: []

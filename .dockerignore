@@ -1,0 +1,15 @@
+.git
+.github
+.claude
+.data
+target
+deploy
+docs
+scripts
+*.md
+!README.md
+.DS_Store
+*.swp
+*.swo
+*.tmp
+*.log

@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      helm: ${{ steps.filter.outputs.helm }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,16 +49,67 @@ jobs:
           fi
 
           RUST_CHANGED="false"
+          HELM_CHANGED="false"
           while IFS= read -r path; do
             case "$path" in
               Cargo.toml|Cargo.lock|crates/*|.github/workflows/ci.yml)
                 RUST_CHANGED="true"
-                break
+                ;;
+            esac
+            case "$path" in
+              deploy/charts/*|Dockerfile|.dockerignore|.github/workflows/ci.yml)
+                HELM_CHANGED="true"
                 ;;
             esac
           done <<< "$CHANGED"
 
           echo "rust=$RUST_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "helm=$HELM_CHANGED" >> "$GITHUB_OUTPUT"
+
+  hygiene:
+    name: Public OSS hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run hygiene check
+        run: ./scripts/check-hygiene.sh
+
+  helm-lint:
+    name: Helm lint and template
+    needs: changes
+    if: needs.changes.outputs.helm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.17.2
+
+      - name: Lint Helm chart
+        run: helm lint deploy/charts/agent-depot
+
+      - name: Render default templates
+        run: helm template agent-depot deploy/charts/agent-depot > /dev/null
+
+      - name: Render full-feature templates
+        run: |
+          helm template agent-depot deploy/charts/agent-depot \
+            --set persistence.enabled=true \
+            --set serviceMonitor.enabled=true \
+            --set networkPolicy.enabled=true \
+            --set podDisruptionBudget.enabled=true \
+            --set mcp.enabled=true \
+            --set mcp.separatePort=8081 \
+            --set secrets.existingSecret=agent-depot-secrets \
+            --set secrets.env.GITHUB_TOKEN=github-token \
+            > /dev/null
 
   rust:
     name: Rust fmt, clippy, and test
@@ -88,7 +140,7 @@ jobs:
 
   ci-gate:
     name: CI gate
-    needs: [changes, rust]
+    needs: [changes, hygiene, helm-lint, rust]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -101,8 +153,16 @@ jobs:
             echo "changes job did not succeed: ${{ needs.changes.result }}"
             exit 1
           fi
+          if [[ "${{ needs.hygiene.result }}" != "success" ]]; then
+            echo "hygiene job failed: ${{ needs.hygiene.result }}"
+            exit 1
+          fi
+          if [[ "${{ needs.helm-lint.result }}" != "success" && "${{ needs.helm-lint.result }}" != "skipped" ]]; then
+            echo "helm-lint job failed: ${{ needs.helm-lint.result }}"
+            exit 1
+          fi
           if [[ "${{ needs.rust.result }}" != "success" && "${{ needs.rust.result }}" != "skipped" ]]; then
             echo "rust job failed: ${{ needs.rust.result }}"
             exit 1
           fi
-          echo "CI gate passed (rust=${{ needs.rust.result }})"
+          echo "CI gate passed (hygiene=${{ needs.hygiene.result }}, helm-lint=${{ needs.helm-lint.result }}, rust=${{ needs.rust.result }})"
