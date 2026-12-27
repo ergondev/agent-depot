@@ -1,0 +1,18 @@
+{
+  "org": "acme",
+  "repo": "demo",
+  "version": 1,
+  "heuristic": "unknownHeuristic",
+  "bundles": [
+    {
+      "id": "base-000001-bad",
+      "kind": "snapshot",
+      "creation_token": 0,
+      "sha256": "short",
+      "size_bytes": -1,
+      "object_key": "",
+      "refs": {},
+      "created_at": "2026-12-27T10:00:00Z"
+    }
+  ]
+}

@@ -148,7 +148,8 @@ async fn mcp_post_http(State(state): State<AppState>, headers: HeaderMap, body: 
         state.oci_cache().clone(),
         state.backups().clone(),
         state.config().cache.max_bytes,
-    );
+    )
+    .with_bundles(state.bundles().clone());
 
     let outcome = dispatch_mcp_request(&embedded, &principal, agent_depot::VERSION, req).await;
     state.metrics().record_mcp_request(

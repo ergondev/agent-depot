@@ -664,6 +664,7 @@ fn json_schemas_and_fixtures_validate() {
         ("worktree", "worktree.schema.json"),
         ("cache-stats", "cache-stats.schema.json"),
         ("backup-manifest", "backup-manifest.schema.json"),
+        ("bundle-manifest", "bundle-manifest.schema.json"),
         ("mcp-tool", "mcp-tool.schema.json"),
         ("acl-policy", "acl-policy.schema.json"),
     ];

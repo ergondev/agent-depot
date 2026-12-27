@@ -1,0 +1,21 @@
+{
+  "org": "acme",
+  "repo": "demo",
+  "version": 1,
+  "heuristic": "creationToken",
+  "bundles": [
+    {
+      "id": "base-000001-0123456789ab",
+      "kind": "base",
+      "creation_token": 1,
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "size_bytes": 4096,
+      "object_key": "bundles/acme/demo/base-000001-0123456789ab.bundle",
+      "version_id": null,
+      "refs": {
+        "refs/heads/main": "1111111111111111111111111111111111111111"
+      },
+      "created_at": "2026-12-27T10:00:00Z"
+    }
+  ]
+}

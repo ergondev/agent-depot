@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use agent_depot_proto::v1::depot_service_client::DepotServiceClient;
 use agent_depot_proto::v1::{
-    BackupManifestMsg, CreateWorktreeRequest, CreateWorktreeResponse, EvictCacheRequest,
-    FinishWorktreeRequest, FinishWorktreeResponse, GetCacheStatsRequest, GetIconBlobRequest,
+    BackupManifestMsg, BundleEntryMsg, BundleManifestMsg, CreateWorktreeRequest,
+    CreateWorktreeResponse, EvictCacheRequest, FinishWorktreeRequest, FinishWorktreeResponse,
+    GenerateBundleRequest, GetBundleManifestRequest, GetCacheStatsRequest, GetIconBlobRequest,
     GetIconBlobResponse, GetIconManifestRequest, GetIconManifestResponse, GetStatusRequest,
     GetStatusResponse, ListBackupsRequest, ListMirrorsRequest, ListMirrorsResponse,
     ListWorktreesRequest, ListWorktreesResponse, SweepWorktreesRequest, SweepWorktreesResponse,
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tonic::transport::Channel;
 
 use crate::backup::{BackupManager, BackupManifest};
+use crate::bundles::{BundleEntry, BundleKind, BundleManager, BundleManifest};
 use crate::cache::{CacheStats, CargoSparseCache, EvictionReport, NpmCache, OciCache};
 use crate::domain::{IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
 use crate::error::{DepotError, Result};
@@ -116,6 +118,17 @@ pub trait DepotClient: Send + Sync {
         org_filter: Option<&str>,
         repo_filter: Option<&str>,
     ) -> Result<Vec<BackupManifest>>;
+
+    /// Generate a base or incremental Git bundle for `org`/`repo`.
+    async fn generate_bundle(
+        &self,
+        org: &str,
+        repo: &str,
+        force_base: bool,
+    ) -> Result<BundleManifest>;
+
+    /// Fetch the persisted Git `bundle-uri` manifest for `org`/`repo`.
+    async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest>;
 }
 
 /// In-process Rust embedding client for `agent-depot` (zero network hop).
@@ -129,6 +142,7 @@ pub struct EmbeddedDepotClient {
     npm_cache: NpmCache,
     oci_cache: OciCache,
     backups: BackupManager,
+    bundles: Option<BundleManager>,
     default_cache_max_bytes: Option<u64>,
 }
 
@@ -155,8 +169,15 @@ impl EmbeddedDepotClient {
             npm_cache,
             oci_cache,
             backups,
+            bundles: None,
             default_cache_max_bytes,
         }
+    }
+
+    /// Attach a [`BundleManager`] so `generate_bundle` and `get_bundle_manifest` run in-process.
+    pub fn with_bundles(mut self, bundles: BundleManager) -> Self {
+        self.bundles = Some(bundles);
+        self
     }
 }
 
@@ -279,6 +300,28 @@ impl DepotClient for EmbeddedDepotClient {
         repo_filter: Option<&str>,
     ) -> Result<Vec<BackupManifest>> {
         self.backups.list_backups(org_filter, repo_filter).await
+    }
+
+    async fn generate_bundle(
+        &self,
+        org: &str,
+        repo: &str,
+        force_base: bool,
+    ) -> Result<BundleManifest> {
+        let bundles = self.bundles.as_ref().ok_or_else(|| {
+            DepotError::Internal("BundleManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        bundles.generate_bundle(org, repo, force_base).await
+    }
+
+    async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest> {
+        let bundles = self.bundles.as_ref().ok_or_else(|| {
+            DepotError::Internal("BundleManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        bundles
+            .get_manifest(org, repo)
+            .await?
+            .ok_or_else(|| DepotError::NotFound(format!("no bundle manifest for '{org}/{repo}'")))
     }
 }
 
@@ -714,6 +757,74 @@ impl DepotHttpClient {
         Ok(resp.json().await?)
     }
 
+    /// Call `POST /v1/bundles/{org}/{repo}`.
+    pub async fn generate_bundle(
+        &self,
+        org: &str,
+        repo: &str,
+        force_base: bool,
+    ) -> Result<BundleManifest> {
+        let mut req = self
+            .http
+            .post(format!("{}/v1/bundles/{org}/{repo}", self.base_url));
+        if force_base {
+            req = req.query(&[("force_base", "true")]);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `GET /v1/bundles/{org}/{repo}/manifest?format=json`.
+    pub async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/bundles/{org}/{repo}/manifest",
+                self.base_url
+            ))
+            .query(&[("format", "json")])
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `GET /v1/bundles/{org}/{repo}/manifest` and return the Git INI `bundle-uri` list.
+    pub async fn get_bundle_list_ini(&self, org: &str, repo: &str) -> Result<String> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/bundles/{org}/{repo}/manifest",
+                self.base_url
+            ))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(body)
+    }
+
     /// Call `POST /v1/worktrees/sweep`.
     pub async fn sweep_worktrees(&self, max_age_secs: u64, dry_run: bool) -> Result<SweepReport> {
         #[derive(Serialize)]
@@ -814,6 +925,19 @@ impl DepotClient for DepotHttpClient {
         repo_filter: Option<&str>,
     ) -> Result<Vec<BackupManifest>> {
         self.list_backups(org_filter, repo_filter).await
+    }
+
+    async fn generate_bundle(
+        &self,
+        org: &str,
+        repo: &str,
+        force_base: bool,
+    ) -> Result<BundleManifest> {
+        self.generate_bundle(org, repo, force_base).await
+    }
+
+    async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest> {
+        self.get_bundle_manifest(org, repo).await
     }
 }
 
@@ -1083,6 +1207,48 @@ impl DepotGrpcClient {
             .map(backup_manifest_from_proto)
             .collect())
     }
+
+    /// Call `DepotService::GenerateBundle`.
+    pub async fn generate_bundle(
+        &mut self,
+        org: impl Into<String>,
+        repo: impl Into<String>,
+        force_base: bool,
+    ) -> Result<BundleManifest> {
+        let resp = self
+            .inner
+            .generate_bundle(GenerateBundleRequest {
+                org: org.into(),
+                repo: repo.into(),
+                force_base,
+            })
+            .await?
+            .into_inner();
+        let msg = resp
+            .manifest
+            .ok_or_else(|| DepotError::Internal("GenerateBundle returned empty manifest".into()))?;
+        Ok(bundle_manifest_from_proto(msg))
+    }
+
+    /// Call `DepotService::GetBundleManifest`.
+    pub async fn get_bundle_manifest(
+        &mut self,
+        org: impl Into<String>,
+        repo: impl Into<String>,
+    ) -> Result<BundleManifest> {
+        let resp = self
+            .inner
+            .get_bundle_manifest(GetBundleManifestRequest {
+                org: org.into(),
+                repo: repo.into(),
+            })
+            .await?
+            .into_inner();
+        let msg = resp.manifest.ok_or_else(|| {
+            DepotError::Internal("GetBundleManifest returned empty manifest".into())
+        })?;
+        Ok(bundle_manifest_from_proto(msg))
+    }
 }
 
 #[async_trait]
@@ -1296,6 +1462,21 @@ impl DepotClient for DepotGrpcClient {
         )
         .await
     }
+
+    async fn generate_bundle(
+        &self,
+        org: &str,
+        repo: &str,
+        force_base: bool,
+    ) -> Result<BundleManifest> {
+        let mut this = self.clone();
+        DepotGrpcClient::generate_bundle(&mut this, org, repo, force_base).await
+    }
+
+    async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest> {
+        let mut this = self.clone();
+        DepotGrpcClient::get_bundle_manifest(&mut this, org, repo).await
+    }
 }
 
 fn worktree_from_proto(wt: agent_depot_proto::v1::WorktreeInfo) -> WorktreeInfo {
@@ -1331,6 +1512,44 @@ fn backup_manifest_from_proto(m: BackupManifestMsg) -> BackupManifest {
         } else {
             Some(m.archive_version_id)
         },
+    }
+}
+
+fn bundle_manifest_from_proto(m: BundleManifestMsg) -> BundleManifest {
+    let bundles = m.bundles.into_iter().map(bundle_entry_from_proto).collect();
+    BundleManifest {
+        org: m.org,
+        repo: m.repo,
+        version: m.version,
+        heuristic: m.heuristic,
+        bundles,
+    }
+}
+
+fn bundle_entry_from_proto(e: BundleEntryMsg) -> BundleEntry {
+    let kind = if e.kind == "incremental" {
+        BundleKind::Incremental
+    } else {
+        BundleKind::Base
+    };
+    let created_at = DateTime::parse_from_rfc3339(&e.created_at)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let refs = e.refs.into_iter().collect();
+    BundleEntry {
+        id: e.id,
+        kind,
+        creation_token: e.creation_token,
+        sha256: e.sha256,
+        size_bytes: e.size_bytes,
+        object_key: e.object_key,
+        version_id: if e.version_id.is_empty() {
+            None
+        } else {
+            Some(e.version_id)
+        },
+        refs,
+        created_at,
     }
 }
 

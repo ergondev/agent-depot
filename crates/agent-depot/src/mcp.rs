@@ -32,6 +32,8 @@ pub const TOOL_CACHE_EVICT: &str = "depot_cache_evict";
 pub const TOOL_LIST_ICONS: &str = "depot_list_icons";
 pub const TOOL_TRIGGER_BACKUP: &str = "depot_trigger_backup";
 pub const TOOL_LIST_BACKUPS: &str = "depot_list_backups";
+pub const TOOL_GENERATE_BUNDLE: &str = "depot_generate_bundle";
+pub const TOOL_GET_BUNDLE_MANIFEST: &str = "depot_get_bundle_manifest";
 
 /// All supported MCP tool names.
 pub const ALL_MCP_TOOLS: &[&str] = &[
@@ -46,6 +48,8 @@ pub const ALL_MCP_TOOLS: &[&str] = &[
     TOOL_LIST_ICONS,
     TOOL_TRIGGER_BACKUP,
     TOOL_LIST_BACKUPS,
+    TOOL_GENERATE_BUNDLE,
+    TOOL_GET_BUNDLE_MANIFEST,
 ];
 
 /// Destructive MCP tools that require explicit `write` or `admin` role.
@@ -180,7 +184,8 @@ impl McpPrincipal {
         if is_destructive_tool(tool) && !self.role.can_write() {
             return false;
         }
-        if tool == TOOL_SYNC_MIRROR || tool == TOOL_CREATE_WORKTREE {
+        if tool == TOOL_SYNC_MIRROR || tool == TOOL_CREATE_WORKTREE || tool == TOOL_GENERATE_BUNDLE
+        {
             return self.role.can_write();
         }
         true
@@ -518,6 +523,35 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "List stored archive backup manifests, optionally filtered by org and repo.",
             "inputSchema": {
                 "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "repo": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_GENERATE_BUNDLE,
+            "description": "Generate a base or incremental Git bundle for a mirrored repository (requires write/admin role).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["org", "repo"],
+                "properties": {
+                    "org": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "force_base": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_GET_BUNDLE_MANIFEST,
+            "description": "Retrieve the Git bundle-uri chain manifest for a mirrored repository.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["org", "repo"],
                 "properties": {
                     "org": { "type": "string" },
                     "repo": { "type": "string" }
@@ -866,6 +900,24 @@ async fn execute_tool(
                 })
                 .collect::<Vec<_>>();
             Ok(json!({ "backups": backups }))
+        }
+        TOOL_GENERATE_BUNDLE => {
+            let org = req_str(&args, "org")?;
+            let repo = req_str(&args, "repo")?;
+            ensure_repo_allowed(principal, &org, &repo)?;
+            let force_base = args
+                .get("force_base")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let manifest = client.generate_bundle(&org, &repo, force_base).await?;
+            Ok(serde_json::to_value(manifest)?)
+        }
+        TOOL_GET_BUNDLE_MANIFEST => {
+            let org = req_str(&args, "org")?;
+            let repo = req_str(&args, "repo")?;
+            ensure_repo_allowed(principal, &org, &repo)?;
+            let manifest = client.get_bundle_manifest(&org, &repo).await?;
+            Ok(serde_json::to_value(manifest)?)
         }
         other => Err(DepotError::Mcp(format!("unknown MCP tool '{other}'"))),
     }

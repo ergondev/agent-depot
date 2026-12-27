@@ -123,6 +123,12 @@ enum Commands {
         #[command(subcommand)]
         action: BackupCommands,
     },
+
+    /// Manage Git bundle-uri chains for hub-to-node replication.
+    Bundle {
+        #[command(subcommand)]
+        action: BundleCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -333,6 +339,37 @@ enum BackupCommands {
 
         #[arg(long)]
         repo: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BundleCommands {
+    /// Generate a base or incremental Git bundle for a mirrored repository.
+    Generate {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        org: String,
+
+        #[arg(long)]
+        repo: String,
+
+        /// Force creation of a fresh base bundle, resetting the chain.
+        #[arg(long)]
+        force_base: bool,
+    },
+
+    /// Fetch the Git bundle-uri manifest for a mirrored repository.
+    Manifest {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        org: String,
+
+        #[arg(long)]
+        repo: String,
     },
 }
 
@@ -711,6 +748,44 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                             b.org, b.repo, b.timestamp, b.size_bytes, b.archive_key
                         );
                     }
+                }
+            }
+        },
+        Commands::Bundle { action } => match action {
+            BundleCommands::Generate {
+                target,
+                org,
+                repo,
+                force_base,
+            } => {
+                let client = connect_client(&target).await?;
+                let manifest = client.generate_bundle(&org, &repo, force_base).await?;
+                if target.json {
+                    print_json(&manifest)?;
+                } else {
+                    println!(
+                        "{}/{}  version={}  heuristic={}  bundles={}",
+                        manifest.org,
+                        manifest.repo,
+                        manifest.version,
+                        manifest.heuristic,
+                        manifest.bundles.len()
+                    );
+                }
+            }
+            BundleCommands::Manifest { target, org, repo } => {
+                if target.grpc_endpoint.is_some() || target.json {
+                    let client = connect_client(&target).await?;
+                    let manifest = client.get_bundle_manifest(&org, &repo).await?;
+                    if target.json {
+                        print_json(&manifest)?;
+                    } else {
+                        print!("{}", manifest.render_git_bundle_list(&target.endpoint));
+                    }
+                } else {
+                    let client = DepotHttpClient::new(&target.endpoint);
+                    let ini = client.get_bundle_list_ini(&org, &repo).await?;
+                    print!("{ini}");
                 }
             }
         },
