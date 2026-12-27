@@ -12,6 +12,7 @@ use subtle::ConstantTimeEq;
 use crate::artefacts::{CreateSnapshotRequest, ResolveArtefactMountRequest};
 use crate::client::{DepotClient, MirrorSyncParams};
 use crate::error::{DepotError, Result};
+use crate::scratch::ResolveScratchRequest;
 use crate::worktrees::CreateWorktreeParams;
 
 /// Latest supported MCP protocol revision.
@@ -41,11 +42,15 @@ pub const TOOL_ARTEFACT_LIST: &str = "artefact_list";
 pub const TOOL_ARTEFACT_SNAPSHOT_CREATE: &str = "artefact_snapshot_create";
 pub const TOOL_ARTEFACT_SNAPSHOT_RESTORE: &str = "artefact_snapshot_restore";
 pub const TOOL_ARTEFACT_MOUNT_RESOLVE: &str = "artefact_mount_resolve";
+pub const TOOL_STORAGE_CONTRACT_GET: &str = "storage_contract_get";
+pub const TOOL_SCRATCH_CONTRACT_RESOLVE: &str = "scratch_contract_resolve";
 
 /// ACL scope granted for read-only artefact operations.
 pub const SCOPE_ARTEFACTS_READ: &str = "artefacts:read";
 /// ACL scope granted for write/snapshot/restore artefact operations.
 pub const SCOPE_ARTEFACTS_WRITE: &str = "artefacts:write";
+/// ACL scope granted for read-only storage and scratch contract inspection.
+pub const SCOPE_CONTRACTS_READ: &str = "contracts:read";
 
 /// All supported MCP tool names.
 pub const ALL_MCP_TOOLS: &[&str] = &[
@@ -66,6 +71,8 @@ pub const ALL_MCP_TOOLS: &[&str] = &[
     TOOL_ARTEFACT_SNAPSHOT_CREATE,
     TOOL_ARTEFACT_SNAPSHOT_RESTORE,
     TOOL_ARTEFACT_MOUNT_RESOLVE,
+    TOOL_STORAGE_CONTRACT_GET,
+    TOOL_SCRATCH_CONTRACT_RESOLVE,
 ];
 
 /// Destructive MCP tools that require explicit `write` or `admin` role.
@@ -203,6 +210,11 @@ impl McpPrincipal {
                             | TOOL_ARTEFACT_MOUNT_RESOLVE
                             | TOOL_ARTEFACT_SNAPSHOT_CREATE
                             | TOOL_ARTEFACT_SNAPSHOT_RESTORE
+                    ))
+                || (pattern == SCOPE_CONTRACTS_READ
+                    && matches!(
+                        tool,
+                        TOOL_STORAGE_CONTRACT_GET | TOOL_SCRATCH_CONTRACT_RESOLVE
                     ))
         });
         if !tool_allowed {
@@ -659,6 +671,33 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
+        json!({
+            "name": TOOL_STORAGE_CONTRACT_GET,
+            "description": "Return the canonical storage-catalogue-v1 contract (requires contracts:read).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_SCRATCH_CONTRACT_RESOLVE,
+            "description": "Resolve and validate an ephemeral /scratch contract (requires contracts:read).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "mount_path": { "type": "string" },
+                    "quota_bytes": { "type": "integer", "minimum": 0 },
+                    "ttl_seconds": { "type": "integer", "minimum": 0 },
+                    "durable_artefacts_dir": { "type": "string" },
+                    "durable_workspace_dir": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
     ]
 }
 
@@ -1072,6 +1111,24 @@ async fn execute_tool(
             };
             let plan = client.resolve_artefact_mount(&req).await?;
             Ok(serde_json::to_value(plan)?)
+        }
+        TOOL_STORAGE_CONTRACT_GET => {
+            let contract = client.storage_contract().await?;
+            Ok(serde_json::to_value(contract)?)
+        }
+        TOOL_SCRATCH_CONTRACT_RESOLVE => {
+            let req = ResolveScratchRequest {
+                session_id: opt_str(&args, "session_id").map(ToOwned::to_owned),
+                mount_path: opt_str(&args, "mount_path").map(ToOwned::to_owned),
+                quota_bytes: args.get("quota_bytes").and_then(Value::as_u64),
+                ttl_seconds: args.get("ttl_seconds").and_then(Value::as_u64),
+                durable_artefacts_dir: opt_str(&args, "durable_artefacts_dir")
+                    .map(ToOwned::to_owned),
+                durable_workspace_dir: opt_str(&args, "durable_workspace_dir")
+                    .map(ToOwned::to_owned),
+            };
+            let contract = client.resolve_scratch_contract(&req).await?;
+            Ok(serde_json::to_value(contract)?)
         }
         other => Err(DepotError::Mcp(format!("unknown MCP tool '{other}'"))),
     }
