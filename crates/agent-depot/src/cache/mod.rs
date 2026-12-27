@@ -1,12 +1,15 @@
 //! Pluggable pull-through cache storage and protocol backends.
 
+pub mod build;
 pub mod cargo;
 pub mod disk;
 pub mod npm;
 pub mod oci;
+pub mod sharing;
 
 use serde::{Deserialize, Serialize};
 
+pub use build::{SharedBuildCache, SharedBuildCacheStats};
 pub use cargo::{
     CACHE_BACKEND_CARGO, CargoSparseCache, DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL,
 };
@@ -19,6 +22,10 @@ pub use oci::{
     BearerChallenge, CACHE_BACKEND_OCI, DEFAULT_OCI_REGISTRY_URL, DOCKER_CONTENT_DIGEST_HEADER,
     DOCKER_DISTRIBUTION_API_VERSION_HEADER, OciCache, OciFetchResponse, parse_bearer_challenge,
     parse_sha256_digest,
+};
+pub use sharing::{
+    CACHE_BACKEND_BUILD, CacheFetchResult, CacheTier, extract_bearer_token, is_sha256_hex,
+    matches_write_token, validate_build_digest, validate_build_tool, validate_trust_domain,
 };
 
 /// Result classification for a pull-through cache lookup.

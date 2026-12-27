@@ -1,11 +1,11 @@
 use agent_depot::{
-    CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM, CACHE_BACKEND_OCI, CacheBackend, CacheFetchResponse,
-    CacheStats, DOCKER_CONTENT_DIGEST_HEADER, DOCKER_DISTRIBUTION_API_VERSION_HEADER, DepotError,
-    OciFetchResponse,
+    CACHE_BACKEND_BUILD, CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM, CACHE_BACKEND_OCI, CacheBackend,
+    CacheFetchResponse, CacheStats, CacheTier, DOCKER_CONTENT_DIGEST_HEADER,
+    DOCKER_DISTRIBUTION_API_VERSION_HEADER, DepotError, OciFetchResponse, SharedBuildCacheStats,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::AppState;
 
 const X_CACHE_HEADER: HeaderName = HeaderName::from_static("x-cache");
+const X_CACHE_TIER_HEADER: HeaderName = HeaderName::from_static("x-cache-tier");
 
 #[derive(Debug, Serialize)]
 struct ErrorBody {
@@ -24,6 +25,20 @@ struct ErrorBody {
 #[derive(Debug, Default, Deserialize)]
 struct TarballQuery {
     sha256: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BuildCacheQuery {
+    no_peer_forward: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExtendedCacheStats {
+    #[serde(flatten)]
+    totals: CacheStats,
+    build: SharedBuildCacheStats,
+    sharing_mode: String,
+    trust_domain: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -48,6 +63,12 @@ pub fn routes() -> Router<AppState> {
         .route("/cache/oci/v2/", get(oci_v2_ping_http))
         .route("/cache/oci/v2", get(oci_v2_ping_http))
         .route("/cache/oci/v2/{*path}", get(oci_v2_dispatch_http))
+        .route(
+            "/cache/build/{trust_domain}/{tool}/{digest}",
+            get(build_cache_get_http)
+                .head(build_cache_head_http)
+                .put(build_cache_put_http),
+        )
         .route("/v1/cache/stats", get(cache_stats_http))
         .route("/v1/cache/evict", post(cache_evict_http))
 }
@@ -228,6 +249,152 @@ fn split_oci_path<'a>(path: &'a str, marker: &str) -> Option<(&'a str, &'a str)>
     Some((name, tail))
 }
 
+async fn build_cache_get_http(
+    State(state): State<AppState>,
+    Path((trust_domain, tool, digest)): Path<(String, String, String)>,
+    Query(query): Query<BuildCacheQuery>,
+) -> Response {
+    let no_forward = query
+        .no_peer_forward
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let allow_peer_pull = !no_forward;
+
+    match state
+        .build_cache()
+        .get(&trust_domain, &tool, &digest, allow_peer_pull)
+        .await
+    {
+        Ok(Some(fetched)) => {
+            let len = fetched.bytes.len() as u64;
+            state
+                .metrics()
+                .record_cache_tier_hit(CACHE_BACKEND_BUILD, fetched.tier.as_metric_label());
+            state.metrics().record_cache_request(
+                CACHE_BACKEND_BUILD,
+                if fetched.tier == CacheTier::L1Local {
+                    "hit"
+                } else {
+                    "miss"
+                },
+            );
+            match fetched.tier {
+                CacheTier::L1Local => {
+                    if no_forward {
+                        state.metrics().record_cache_cross_node_bytes("tx", len);
+                    }
+                }
+                CacheTier::L2Peer | CacheTier::L2ObjectStore => {
+                    state.metrics().record_cache_cross_node_bytes("rx", len);
+                }
+            }
+
+            let mut resp = (StatusCode::OK, fetched.bytes).into_response();
+            let ct = fetched
+                .content_type
+                .as_deref()
+                .unwrap_or("application/octet-stream");
+            if let Ok(val) = HeaderValue::from_str(ct) {
+                resp.headers_mut().insert(CONTENT_TYPE, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(fetched.tier.as_header_value()) {
+                resp.headers_mut().insert(X_CACHE_TIER_HEADER, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+                resp.headers_mut().insert(CONTENT_LENGTH, val);
+            }
+            resp
+        }
+        Ok(None) => {
+            state
+                .metrics()
+                .record_cache_request(CACHE_BACKEND_BUILD, "miss");
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Err(err) => {
+            state
+                .metrics()
+                .record_cache_request(CACHE_BACKEND_BUILD, "error");
+            depot_error_to_http(err)
+        }
+    }
+}
+
+async fn build_cache_head_http(
+    State(state): State<AppState>,
+    Path((trust_domain, tool, digest)): Path<(String, String, String)>,
+) -> Response {
+    match state
+        .build_cache()
+        .head(&trust_domain, &tool, &digest)
+        .await
+    {
+        Ok(Some((tier, size_bytes))) => {
+            let mut resp = StatusCode::OK.into_response();
+            if let Ok(val) = HeaderValue::from_str(tier.as_header_value()) {
+                resp.headers_mut().insert(X_CACHE_TIER_HEADER, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&size_bytes.to_string()) {
+                resp.headers_mut().insert(CONTENT_LENGTH, val);
+            }
+            resp
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => depot_error_to_http(err),
+    }
+}
+
+async fn build_cache_put_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((trust_domain, tool, digest)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let auth_header = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
+    if !state.build_cache().is_write_authorized(auth_header) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "build cache writes are disabled; provide a valid warmer bearer token"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let len = body.len() as u64;
+    match state
+        .build_cache()
+        .put(&trust_domain, &tool, &digest, content_type, &body)
+        .await
+    {
+        Ok(sha256) => {
+            state.metrics().record_cache_cross_node_bytes("rx", len);
+            if let Ok((_, stored_bytes)) = state.build_cache().store().storage_usage().await {
+                state.metrics().set_cache_stored_bytes(stored_bytes);
+            }
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "trust_domain": trust_domain,
+                    "tool": tool,
+                    "digest": digest,
+                    "sha256": sha256,
+                    "size_bytes": len,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            state
+                .metrics()
+                .record_cache_request(CACHE_BACKEND_BUILD, "error");
+            depot_error_to_http(err)
+        }
+    }
+}
+
 async fn cache_stats_http(State(state): State<AppState>) -> Response {
     let cargo = match state.cargo_cache().stats().await {
         Ok(s) => s,
@@ -241,21 +408,34 @@ async fn cache_stats_http(State(state): State<AppState>) -> Response {
         Ok(s) => s,
         Err(err) => return depot_error_to_http(err),
     };
-
-    let combined = CacheStats {
-        entries: cargo.entries,
-        stored_bytes: cargo.stored_bytes,
-        hits: cargo.hits + npm.hits + oci.hits,
-        misses: cargo.misses + npm.misses + oci.misses,
-        revalidated: cargo.revalidated + npm.revalidated + oci.revalidated,
-        stale: cargo.stale + npm.stale + oci.stale,
-        errors: cargo.errors + npm.errors + oci.errors,
+    let build = match state.build_cache().stats().await {
+        Ok(s) => s,
+        Err(err) => return depot_error_to_http(err),
     };
 
-    state
-        .metrics()
-        .set_cache_stored_bytes(combined.stored_bytes);
-    (StatusCode::OK, Json(combined)).into_response()
+    let totals = CacheStats {
+        entries: cargo.entries,
+        stored_bytes: cargo.stored_bytes,
+        hits: cargo.hits + npm.hits + oci.hits + build.stats.hits,
+        misses: cargo.misses + npm.misses + oci.misses + build.stats.misses,
+        revalidated: cargo.revalidated + npm.revalidated + oci.revalidated,
+        stale: cargo.stale + npm.stale + oci.stale,
+        errors: cargo.errors + npm.errors + oci.errors + build.stats.errors,
+    };
+
+    state.metrics().set_cache_stored_bytes(totals.stored_bytes);
+    let sharing_mode = build.sharing_mode.as_str().to_string();
+    let trust_domain = build.trust_domain.clone();
+    (
+        StatusCode::OK,
+        Json(ExtendedCacheStats {
+            totals,
+            build,
+            sharing_mode,
+            trust_domain,
+        }),
+    )
+        .into_response()
 }
 
 async fn cache_evict_http(State(state): State<AppState>, body: Bytes) -> Response {
