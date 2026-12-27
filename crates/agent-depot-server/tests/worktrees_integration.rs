@@ -359,3 +359,226 @@ async fn worktrees_http_grpc_roundtrip_and_metrics() {
 
     let _ = shutdown_tx.send(());
 }
+
+fn git_version_at_least(major: u32, minor: u32) -> bool {
+    let output = Command::new("git")
+        .arg("--version")
+        .output()
+        .expect("git --version");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split_whitespace().nth(2).unwrap_or("");
+    let mut parts = version.split('.');
+    let got_major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let got_minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (got_major, got_minor) >= (major, minor)
+}
+
+#[cfg(unix)]
+fn set_mode_recursive(path: &Path, make_writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut stack = vec![path.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(current) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if make_writable {
+                let mut perms = meta.permissions();
+                perms.set_mode(perms.mode() | 0o200);
+                let _ = std::fs::set_permissions(&current, perms);
+            }
+            if let Ok(entries) = std::fs::read_dir(&current) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+            dirs.push(current);
+        } else {
+            let mut perms = meta.permissions();
+            let mode = perms.mode();
+            let new_mode = if make_writable {
+                mode | 0o200
+            } else {
+                mode & !0o222
+            };
+            perms.set_mode(new_mode);
+            let _ = std::fs::set_permissions(&current, perms);
+        }
+    }
+    if !make_writable {
+        for dir in dirs.into_iter().rev() {
+            if let Ok(meta) = std::fs::metadata(&dir) {
+                let mut perms = meta.permissions();
+                perms.set_mode(perms.mode() & !0o222);
+                let _ = std::fs::set_permissions(&dir, perms);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn three_layer_isolation_gc_guards_alternates_relative_paths_and_prune_safety() {
+    let root = TestDir::new("worktrees-3layer");
+    let (upstream_dir, sha1) = init_local_upstream(root.path(), "upstream-iso");
+    let mirrors_dir = root.path().join("mirrors");
+    let worktrees_dir = root.path().join("worktrees");
+
+    // Create an extra branch upstream so we can delete it later and trigger mirror pruning.
+    run_git(&upstream_dir, &["checkout", "-b", "ephemeral-upstream"]);
+    std::fs::write(upstream_dir.join("TEMP.txt"), "temp\n").expect("write TEMP.txt");
+    run_git(&upstream_dir, &["add", "TEMP.txt"]);
+    run_git(&upstream_dir, &["commit", "-m", "ephemeral branch"]);
+    run_git(&upstream_dir, &["checkout", "main"]);
+
+    let layout = MirrorLayout::new(&mirrors_dir, &worktrees_dir);
+    let mirrors = MirrorManager::new(layout.clone());
+    let repo = RepoId::new("github", "ergondev", "iso").unwrap();
+    mirrors
+        .sync_repo(&repo, upstream_dir.to_str().unwrap())
+        .await
+        .expect("initial mirror sync");
+
+    let bare_path = layout.bare_path("ergondev", "iso").unwrap();
+    let base_path = layout.base_path("ergondev", "iso").unwrap();
+
+    // 4. Bare-mirror GC guards are configured.
+    assert_eq!(
+        run_git(&bare_path, &["config", "--get", "gc.pruneExpire"]),
+        "never"
+    );
+    assert_eq!(run_git(&bare_path, &["config", "--get", "gc.auto"]), "0");
+    assert_eq!(
+        run_git(&bare_path, &["config", "--get", "gc.worktreePruneExpire"]),
+        "never"
+    );
+    assert_eq!(
+        run_git(&bare_path, &["config", "--get", "repack.writeBitmaps"]),
+        "false"
+    );
+
+    // 2. .base is a standalone normal git repository (directory, not gitfile)
+    //    with objects/info/alternates pointing at bare mirror objects, and
+    //    no worktrees attached to the bare mirror.
+    assert!(
+        base_path.join(".git").is_dir(),
+        ".base/.git must be a directory (standalone repo)"
+    );
+    assert!(!bare_path.join("worktrees").exists());
+
+    let alternates_path = base_path.join(".git/objects/info/alternates");
+    let alternates = std::fs::read_to_string(&alternates_path).expect("read alternates");
+    let canonical_bare_objects =
+        std::fs::canonicalize(bare_path.join("objects")).expect("canonical bare objects");
+    assert!(
+        alternates
+            .lines()
+            .any(|l| l.trim() == canonical_bare_objects.to_str().unwrap()),
+        "alternates '{alternates}' must contain '{}'",
+        canonical_bare_objects.display()
+    );
+
+    // 3. worktree.useRelativePaths is enabled on .base.
+    assert_eq!(
+        run_git(
+            &base_path,
+            &["config", "--get", "worktree.useRelativePaths"]
+        ),
+        "true"
+    );
+
+    // 1. Mirror prune isolation: create a task worktree with a local commit,
+    //    update upstream (delete branch + advance main), sync mirror again,
+    //    and assert the task branch and commit remain completely untouched.
+    let manager = WorktreeManager::new(layout.clone());
+    let wt = manager
+        .create_worktree("ergondev", "iso", "task-iso", "task/feature-1", "main")
+        .await
+        .expect("create task-iso worktree");
+    assert_eq!(wt.head_sha, sha1);
+    assert!(!bare_path.join("worktrees").exists());
+
+    // Relative gitdir check on Git >= 2.48.
+    let gitfile_content = std::fs::read_to_string(wt.path.join(".git")).expect("read wt .git");
+    if git_version_at_least(2, 48) {
+        let gitdir = gitfile_content
+            .trim()
+            .strip_prefix("gitdir:")
+            .expect("gitfile must start with gitdir:")
+            .trim();
+        assert!(
+            !gitdir.starts_with('/'),
+            "expected relative gitdir path on git >= 2.48, got '{gitdir}'"
+        );
+    }
+
+    std::fs::write(wt.path.join("FEATURE.txt"), "feature work\n").expect("write feature");
+    run_git(&wt.path, &["add", "FEATURE.txt"]);
+    run_git(&wt.path, &["commit", "-m", "task feature commit"]);
+    let feature_sha = run_git(&wt.path, &["rev-parse", "HEAD"]);
+
+    // Advance upstream main and delete ephemeral-upstream.
+    std::fs::write(upstream_dir.join("README.md"), "hello v2\n").expect("update README");
+    run_git(&upstream_dir, &["add", "README.md"]);
+    run_git(&upstream_dir, &["commit", "-m", "advance main"]);
+    let main_sha2 = run_git(&upstream_dir, &["rev-parse", "HEAD"]);
+    run_git(&upstream_dir, &["branch", "-D", "ephemeral-upstream"]);
+
+    // Sync bare mirror (runs `git remote update --prune`) and .base.
+    mirrors
+        .sync_repo(&repo, upstream_dir.to_str().unwrap())
+        .await
+        .expect("resync mirror after upstream prune");
+
+    assert_eq!(run_git(&base_path, &["rev-parse", "HEAD"]), main_sha2);
+    assert_eq!(
+        run_git(&wt.path, &["rev-parse", "HEAD"]),
+        feature_sha,
+        "task worktree commit must survive mirror prune"
+    );
+    assert_eq!(
+        run_git(&base_path, &["rev-parse", "refs/heads/task/feature-1"]),
+        feature_sha,
+        "task branch ref in .base must survive mirror prune"
+    );
+
+    // 2b. Read-only bare mirror boundary: creating, committing, and finishing a worktree
+    //     must succeed even when the bare mirror is chmod -R a-w.
+    #[cfg(unix)]
+    {
+        set_mode_recursive(&bare_path, false);
+        let ro_res = async {
+            let wt_ro = manager
+                .create_worktree("ergondev", "iso", "task-ro", "task/readonly-test", "main")
+                .await?;
+            std::fs::write(wt_ro.path.join("RO.txt"), "ok\n").expect("write RO.txt");
+            run_git(&wt_ro.path, &["add", "RO.txt"]);
+            run_git(&wt_ro.path, &["commit", "-m", "commit under ro mirror"]);
+            manager
+                .finish_worktree("ergondev", "iso", "task-ro", false)
+                .await
+        }
+        .await;
+        set_mode_recursive(&bare_path, true);
+        ro_res.expect("create/commit/finish must succeed with read-only bare mirror");
+    }
+
+    // Finish task-iso cleanly and ensure .base and bare mirror stay intact.
+    manager
+        .finish_worktree("ergondev", "iso", "task-iso", false)
+        .await
+        .expect("finish task-iso");
+    assert!(base_path.join(".git").is_dir());
+    assert!(bare_path.join("HEAD").is_file());
+    assert!(!bare_path.join("worktrees").exists());
+}
