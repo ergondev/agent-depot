@@ -12,6 +12,11 @@ use crate::cache::{
 use crate::domain::SyncMode;
 use crate::error::{DepotError, Result};
 use crate::mcp::McpConfig;
+use crate::scratch::{
+    DEFAULT_SCRATCH_MARKER_FILENAME, DEFAULT_SCRATCH_MOUNT_PATH, DEFAULT_SCRATCH_QUOTA_BYTES,
+    DEFAULT_SCRATCH_RECLAIM_THRESHOLD_PCT, DEFAULT_SCRATCH_SOFT_QUOTA_PCT,
+    DEFAULT_SCRATCH_TTL_SECONDS, validate_marker_filename, validate_scratch_thresholds,
+};
 
 /// Top-level `agent-depot` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -28,6 +33,7 @@ pub struct Config {
     pub backup: BackupConfig,
     pub lfs: LfsConfig,
     pub artefacts: ArtefactConfig,
+    pub scratch: ScratchConfig,
     pub mcp: McpConfig,
 }
 
@@ -553,6 +559,37 @@ impl Default for ArtefactConfig {
     }
 }
 
+/// Ephemeral `/scratch` mount, quota, and marker configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScratchConfig {
+    /// Default mount path for ephemeral scratch storage.
+    pub mount_path: PathBuf,
+    /// Marker filename written inside the ephemeral scratch directory.
+    pub marker_filename: String,
+    /// Default hard quota in bytes allocated to ephemeral scratch.
+    pub default_quota_bytes: u64,
+    /// Usage percentage at which background reclamation begins.
+    pub reclaim_threshold_pct: u8,
+    /// Soft quota percentage warning threshold.
+    pub soft_quota_pct: u8,
+    /// Default TTL in seconds for unreferenced scratch entries.
+    pub default_ttl_seconds: u64,
+}
+
+impl Default for ScratchConfig {
+    fn default() -> Self {
+        Self {
+            mount_path: PathBuf::from(DEFAULT_SCRATCH_MOUNT_PATH),
+            marker_filename: DEFAULT_SCRATCH_MARKER_FILENAME.to_string(),
+            default_quota_bytes: DEFAULT_SCRATCH_QUOTA_BYTES,
+            reclaim_threshold_pct: DEFAULT_SCRATCH_RECLAIM_THRESHOLD_PCT,
+            soft_quota_pct: DEFAULT_SCRATCH_SOFT_QUOTA_PCT,
+            default_ttl_seconds: DEFAULT_SCRATCH_TTL_SECONDS,
+        }
+    }
+}
+
 impl Config {
     /// Parse a configuration from a TOML string.
     pub fn from_toml_str(contents: &str) -> Result<Self> {
@@ -902,6 +939,54 @@ impl Config {
                 ))
             })?;
         }
+        if let Some(dir) = get_var("ERGON_SCRATCH_DIR")
+            .or_else(|| get_var("AGENT_SCRATCH_DIR"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.mount_path = PathBuf::from(dir.trim());
+        }
+        if let Some(marker) = get_var("ERGON_SCRATCH_MARKER_FILENAME")
+            .or_else(|| get_var("AGENT_SCRATCH_MARKER_FILENAME"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.marker_filename = marker.trim().to_string();
+        }
+        if let Some(quota) = get_var("ERGON_SCRATCH_QUOTA_BYTES")
+            .or_else(|| get_var("AGENT_SCRATCH_QUOTA_BYTES"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.default_quota_bytes = quota.trim().parse::<u64>().map_err(|e| {
+                DepotError::Config(format!("invalid ERGON_SCRATCH_QUOTA_BYTES '{quota}': {e}"))
+            })?;
+        }
+        if let Some(reclaim) = get_var("ERGON_SCRATCH_RECLAIM_THRESHOLD_PCT")
+            .or_else(|| get_var("AGENT_SCRATCH_RECLAIM_THRESHOLD_PCT"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.reclaim_threshold_pct = reclaim.trim().parse::<u8>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid ERGON_SCRATCH_RECLAIM_THRESHOLD_PCT '{reclaim}': {e}"
+                ))
+            })?;
+        }
+        if let Some(soft) = get_var("ERGON_SCRATCH_SOFT_QUOTA_PCT")
+            .or_else(|| get_var("AGENT_SCRATCH_SOFT_QUOTA_PCT"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.soft_quota_pct = soft.trim().parse::<u8>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid ERGON_SCRATCH_SOFT_QUOTA_PCT '{soft}': {e}"
+                ))
+            })?;
+        }
+        if let Some(ttl) = get_var("ERGON_SCRATCH_TTL_SECONDS")
+            .or_else(|| get_var("AGENT_SCRATCH_TTL_SECONDS"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.default_ttl_seconds = ttl.trim().parse::<u64>().map_err(|e| {
+                DepotError::Config(format!("invalid ERGON_SCRATCH_TTL_SECONDS '{ttl}': {e}"))
+            })?;
+        }
         Ok(())
     }
 
@@ -927,6 +1012,13 @@ impl Config {
         }
         crate::cache::sharing::validate_trust_domain(&self.cache.sharing.trust_domain)
             .map_err(|e| DepotError::Config(format!("invalid cache.sharing.trust_domain: {e}")))?;
+        validate_scratch_thresholds(
+            self.scratch.reclaim_threshold_pct,
+            self.scratch.soft_quota_pct,
+        )
+        .map_err(|e| DepotError::Config(e.to_string()))?;
+        validate_marker_filename(&self.scratch.marker_filename)
+            .map_err(|e| DepotError::Config(e.to_string()))?;
         for forge in &self.forges {
             if forge.name.trim().is_empty() {
                 return Err(DepotError::Config(

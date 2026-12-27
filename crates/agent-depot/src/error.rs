@@ -55,6 +55,10 @@ pub enum DepotError {
     #[error("artefact error: {0}")]
     Artefact(String),
 
+    /// Ephemeral scratch contract, marker, or mount-overlap validation error.
+    #[error("scratch error: {0}")]
+    Scratch(String),
+
     /// MCP protocol or ACL denial error.
     #[error("mcp error: {0}")]
     Mcp(String),

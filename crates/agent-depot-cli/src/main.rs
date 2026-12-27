@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use agent_depot::{
     Config, CreateSnapshotRequest, CreateWorktreeParams, DepotClient, DepotGrpcClient,
     DepotHttpClient, LogFormat, MirrorSyncParams, ObservabilityConfig, ResolveArtefactMountRequest,
-    SyncMode, VERSION,
+    ResolveScratchRequest, SyncMode, VERSION, canonical_storage_catalogue,
+    resolve_scratch_contract, validate_mounts_against_protected, verify_scratch_marker,
+    write_scratch_marker,
 };
 use agent_depot_server::DepotServer;
 use clap::{Args, Parser, Subcommand};
@@ -135,6 +137,68 @@ enum Commands {
     Artefacts {
         #[command(subcommand)]
         action: ArtefactCommands,
+    },
+
+    /// Inspect canonical storage catalogue contracts and validate mount paths.
+    Contracts {
+        #[command(subcommand)]
+        action: ContractsCommands,
+    },
+
+    /// Initialize and verify ephemeral scratch marker files.
+    Scratch {
+        #[command(subcommand)]
+        action: ScratchCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ContractsCommands {
+    /// Print the canonical storage-catalogue-v1 contract as JSON.
+    Show {
+        /// Optional path to a TOML configuration file.
+        #[arg(short, long, env = "AGENT_DEPOT_CONFIG")]
+        config: Option<PathBuf>,
+    },
+
+    /// Validate mount paths for pairwise and protected-mount overlaps.
+    ValidateMounts {
+        /// Absolute mount paths to validate.
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScratchCommands {
+    /// Atomically write an ephemeral scratch marker file (.EPHEMERAL_SCRATCH).
+    InitMarker {
+        /// Directory in which to write the marker file.
+        #[arg(long)]
+        dir: PathBuf,
+
+        /// Optional session identifier.
+        #[arg(long)]
+        session_id: Option<String>,
+
+        /// Optional mount path override recorded in the contract.
+        #[arg(long)]
+        mount_path: Option<String>,
+
+        /// Optional hard quota in bytes.
+        #[arg(long)]
+        quota_bytes: Option<u64>,
+
+        /// Optional TTL in seconds.
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
+    },
+
+    /// Verify an existing ephemeral scratch marker file (.EPHEMERAL_SCRATCH).
+    Verify {
+        /// Directory containing the marker file.
+        #[arg(long)]
+        dir: PathBuf,
     },
 }
 
@@ -1059,6 +1123,53 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                         plan.read_only
                     );
                 }
+            }
+        },
+        Commands::Contracts { action } => match action {
+            ContractsCommands::Show { config } => {
+                let cfg = Config::load(config.as_deref())?;
+                let catalogue = canonical_storage_catalogue(&cfg);
+                print_json(&catalogue)?;
+            }
+            ContractsCommands::ValidateMounts { paths } => {
+                let result = validate_mounts_against_protected(&paths);
+                print_json(&result)?;
+                if !result.valid {
+                    return Err(agent_depot::DepotError::Scratch(
+                        "mount overlap validation failed".to_string(),
+                    ));
+                }
+            }
+        },
+        Commands::Scratch { action } => match action {
+            ScratchCommands::InitMarker {
+                dir,
+                session_id,
+                mount_path,
+                quota_bytes,
+                ttl_seconds,
+            } => {
+                let cfg = Config::load(None)?;
+                let contract = resolve_scratch_contract(
+                    &cfg.scratch,
+                    ResolveScratchRequest {
+                        session_id,
+                        mount_path,
+                        quota_bytes,
+                        ttl_seconds,
+                        durable_artefacts_dir: None,
+                        durable_workspace_dir: None,
+                    },
+                )?;
+                let marker_path = write_scratch_marker(&dir, &contract)?;
+                print_json(&serde_json::json!({
+                    "markerPath": marker_path,
+                    "contract": contract,
+                }))?;
+            }
+            ScratchCommands::Verify { dir } => {
+                let contract = verify_scratch_marker(&dir)?;
+                print_json(&contract)?;
             }
         },
     }

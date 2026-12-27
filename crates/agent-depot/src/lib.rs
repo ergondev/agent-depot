@@ -17,6 +17,7 @@ pub mod lfs;
 pub mod mcp;
 pub mod mirrors;
 pub mod s3;
+pub mod scratch;
 pub mod traits;
 pub mod worktrees;
 
@@ -48,8 +49,8 @@ pub use client::{
 pub use config::{
     ArtefactConfig, BackupConfig, CacheConfig, CacheSharingConfig, CacheSharingMode,
     CargoCacheConfig, Config, ForgeConfig, ForgeKind, LfsConfig, LogFormat, NodeConfig,
-    NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig, OciCacheConfig, ServerConfig,
-    StorageConfig, SyncConfig,
+    NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig, OciCacheConfig, ScratchConfig,
+    ServerConfig, StorageConfig, SyncConfig,
 };
 pub use domain::{
     ArtefactHydrationMode, CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId,
@@ -73,11 +74,12 @@ pub use mcp::{
     ALL_MCP_TOOLS, DESTRUCTIVE_MCP_TOOLS, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
     MCP_PROTOCOL_VERSION_LATEST, MCP_PROTOCOL_VERSIONS, MCP_SESSION_ID_HEADER, McpConfig,
     McpDispatchOutcome, McpPrincipal, McpRole, McpTokenPolicy, McpUnauthenticatedPolicy,
-    SCOPE_ARTEFACTS_READ, SCOPE_ARTEFACTS_WRITE, TOOL_ARTEFACT_LIST, TOOL_ARTEFACT_MOUNT_RESOLVE,
-    TOOL_ARTEFACT_SNAPSHOT_CREATE, TOOL_ARTEFACT_SNAPSHOT_RESTORE, TOOL_CACHE_EVICT,
-    TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE, TOOL_GENERATE_BUNDLE,
-    TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS, TOOL_LIST_MIRRORS,
-    TOOL_LIST_WORKTREES, TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP,
+    SCOPE_ARTEFACTS_READ, SCOPE_ARTEFACTS_WRITE, SCOPE_CONTRACTS_READ, TOOL_ARTEFACT_LIST,
+    TOOL_ARTEFACT_MOUNT_RESOLVE, TOOL_ARTEFACT_SNAPSHOT_CREATE, TOOL_ARTEFACT_SNAPSHOT_RESTORE,
+    TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE,
+    TOOL_GENERATE_BUNDLE, TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS,
+    TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES, TOOL_SCRATCH_CONTRACT_RESOLVE,
+    TOOL_STORAGE_CONTRACT_GET, TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP,
     authenticate_mcp_request, dispatch_mcp_request, is_destructive_tool,
     negotiate_protocol_version, rpc_code, tool_definitions,
 };
@@ -86,6 +88,19 @@ pub use s3::{
     LocalFsObjectStore, ObjectData, ObjectMetadata, ObjectStore, ObjectSummary, PutObjectOutput,
     S3ClientConfig, S3ObjectStore, SigV4Credentials, SigV4Headers, build_object_store,
     normalize_object_key, sign_s3_request,
+};
+pub use scratch::{
+    DEFAULT_SCRATCH_FILESYSTEM, DEFAULT_SCRATCH_MARKER_FILENAME, DEFAULT_SCRATCH_MOUNT_OPTIONS,
+    DEFAULT_SCRATCH_MOUNT_PATH, DEFAULT_SCRATCH_QUOTA_BYTES, DEFAULT_SCRATCH_RECLAIM_THRESHOLD_PCT,
+    DEFAULT_SCRATCH_SOFT_QUOTA_PCT, DEFAULT_SCRATCH_TTL_SECONDS, DurableTargets,
+    EPHEMERAL_SCRATCH_SCHEMA_VERSION, EphemeralScratchContract, FIXED_MOUNTS, MountConflict,
+    MountValidationResult, PROTECTED_SYSTEM_MOUNTS, RESERVED_ENV, ResolveScratchRequest,
+    SCRATCH_PROTECTED_MOUNTS, STORAGE_CATALOGUE_SCHEMA_VERSION, StorageCatalogueContract,
+    StorageTiers, TierA, TierB, TierC, TierD, TierE, ToolsetCachePathPolicy,
+    canonical_storage_catalogue, normalize_mount_path, paths_overlap, resolve_scratch_contract,
+    validate_marker_filename, validate_mount_overlap, validate_mounts_against_protected,
+    validate_scratch_thresholds, verify_scratch_marker, verify_scratch_marker_named,
+    write_scratch_marker, write_scratch_marker_named,
 };
 pub use traits::CacheBackend;
 pub use worktrees::{
