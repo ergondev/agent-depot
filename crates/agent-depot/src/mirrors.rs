@@ -496,6 +496,7 @@ impl MirrorManager {
             if current_origin.as_deref() != Some(upstream_url) {
                 run_git(bare_path, &["remote", "set-url", "origin", upstream_url]).await?;
             }
+            configure_bare_mirror_gc_guards(bare_path).await?;
             run_git(bare_path, &["remote", "update", "--prune"]).await?;
         } else {
             info!(repo = %repo, bare_path = %bare_path.display(), "cloning new bare mirror");
@@ -524,12 +525,13 @@ impl MirrorManager {
                 tokio::fs::remove_dir_all(bare_path).await?;
             }
             tokio::fs::rename(&tmp_path, bare_path).await?;
+            configure_bare_mirror_gc_guards(bare_path).await?;
         }
 
         let (default_branch, head_sha) = inspect_bare_head(bare_path).await;
 
         if let Some(sha) = head_sha.as_deref() {
-            sync_base_checkout(bare_path, base_path, sha).await?;
+            sync_base_checkout(bare_path, base_path, default_branch.as_deref(), sha).await?;
         }
 
         let now = Utc::now();
@@ -551,40 +553,138 @@ impl MirrorManager {
     }
 }
 
-async fn sync_base_checkout(bare_path: &Path, base_path: &Path, head_sha: &str) -> Result<()> {
+/// Configure safe garbage-collection guards on a bare mirror so objects referenced
+/// by `.base` or active task worktrees are never pruned mid-task.
+async fn configure_bare_mirror_gc_guards(bare_path: &Path) -> Result<()> {
+    for (key, value) in [
+        ("gc.pruneExpire", "never"),
+        ("gc.auto", "0"),
+        ("gc.worktreePruneExpire", "never"),
+        ("repack.writeBitmaps", "false"),
+        ("gc.cruftPacks", "true"),
+    ] {
+        run_git(bare_path, &["config", key, value]).await?;
+    }
+    Ok(())
+}
+
+/// Synchronize `<worktrees_dir>/<org>/.base/<repo>` as a standalone normal Git repository
+/// sharing objects with the bare mirror via `objects/info/alternates` and using relative
+/// worktree paths for portability across container bind mounts.
+async fn sync_base_checkout(
+    bare_path: &Path,
+    base_path: &Path,
+    default_branch: Option<&str>,
+    head_sha: &str,
+) -> Result<()> {
     if let Some(parent) = base_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let git_marker = base_path.join(".git");
-    if git_marker.exists() {
-        let checkout_res = run_git(base_path, &["checkout", "--detach", "--force", head_sha]).await;
-        if checkout_res.is_err() {
-            // Handle standalone clone `.base` checkouts that do not share the bare object DB.
-            let bare_str = bare_path.to_str().ok_or_else(|| {
-                DepotError::Mirror("bare mirror path is not valid UTF-8".to_string())
-            })?;
-            run_git(base_path, &["fetch", bare_str, head_sha]).await?;
-            run_git(base_path, &["checkout", "--detach", "--force", head_sha]).await?;
-        }
-        run_git(base_path, &["reset", "--hard", head_sha]).await?;
-        run_git(base_path, &["clean", "-fdx"]).await?;
-        return Ok(());
-    }
-
-    if base_path.exists() {
+    let git_dir = base_path.join(".git");
+    if git_dir.is_file() {
+        // Migrate legacy worktree-attached `.base` checkout (where `.git` is a gitfile
+        // pointing into the bare mirror) to a standalone normal Git repository.
+        info!(
+            base_path = %base_path.display(),
+            "migrating legacy linked-worktree .base to standalone normal git repository"
+        );
         tokio::fs::remove_dir_all(base_path).await?;
     }
 
-    let _ = run_git(bare_path, &["worktree", "prune"]).await;
-    let base_str = base_path
+    if !git_dir.is_dir() {
+        if base_path.exists() {
+            tokio::fs::remove_dir_all(base_path).await?;
+        }
+        tokio::fs::create_dir_all(base_path).await?;
+        run_git(base_path, &["init"]).await?;
+    }
+
+    let bare_str = bare_path
         .to_str()
-        .ok_or_else(|| DepotError::Mirror(".base path is not valid UTF-8".to_string()))?;
+        .ok_or_else(|| DepotError::Mirror("bare mirror path is not valid UTF-8".to_string()))?;
+
+    // Ensure `origin` points at the bare mirror with standard fetch refspec.
+    let current_origin = run_git(base_path, &["config", "--get", "remote.origin.url"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string());
+    if current_origin.is_none() {
+        run_git(base_path, &["remote", "add", "origin", bare_str]).await?;
+    } else if current_origin.as_deref() != Some(bare_str) {
+        run_git(base_path, &["remote", "set-url", "origin", bare_str]).await?;
+    }
     run_git(
-        bare_path,
-        &["worktree", "add", "--force", "--detach", base_str, head_sha],
+        base_path,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
     )
     .await?;
+
+    // Ensure objects/info/alternates points to the bare mirror's object store.
+    write_alternates(bare_path, &git_dir).await?;
+
+    // Enable relative worktree paths so attached task worktrees survive bind-mount changes.
+    run_git(base_path, &["config", "worktree.useRelativePaths", "true"]).await?;
+
+    // Fetch mirror refs into refs/remotes/origin/* without touching local task branches.
+    run_git(base_path, &["fetch", "origin", "--prune"]).await?;
+
+    let target_ref = default_branch
+        .map(|branch| format!("refs/remotes/origin/{branch}"))
+        .unwrap_or_else(|| head_sha.to_string());
+
+    let checkout_target = if run_git(base_path, &["rev-parse", "--verify", &target_ref])
+        .await
+        .is_ok()
+    {
+        target_ref
+    } else {
+        head_sha.to_string()
+    };
+
+    run_git(
+        base_path,
+        &["checkout", "--detach", "--force", &checkout_target],
+    )
+    .await?;
+    run_git(base_path, &["reset", "--hard", &checkout_target]).await?;
+    run_git(base_path, &["clean", "-fdx"]).await?;
+    Ok(())
+}
+
+async fn write_alternates(bare_path: &Path, base_git_dir: &Path) -> Result<()> {
+    let bare_objects = bare_path.join("objects");
+    let canonical_objects =
+        std::fs::canonicalize(&bare_objects).unwrap_or_else(|_| bare_objects.clone());
+    let objects_str = canonical_objects.to_str().ok_or_else(|| {
+        DepotError::Mirror("bare mirror objects path is not valid UTF-8".to_string())
+    })?;
+
+    let info_dir = base_git_dir.join("objects").join("info");
+    tokio::fs::create_dir_all(&info_dir).await?;
+    let alternates_path = info_dir.join("alternates");
+
+    let existing = tokio::fs::read_to_string(&alternates_path)
+        .await
+        .unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    if !lines.iter().any(|l| l == objects_str) {
+        lines.push(objects_str.to_string());
+        let mut content = lines.join("\n");
+        content.push('\n');
+        tokio::fs::write(&alternates_path, content).await?;
+    }
+
     Ok(())
 }
 

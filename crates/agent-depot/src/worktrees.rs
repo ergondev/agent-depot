@@ -100,10 +100,11 @@ type RepoLockMap = HashMap<RepoKey, Arc<Mutex<()>>>;
 
 /// Manages isolated task worktrees over a `git-base` compatible [`MirrorLayout`].
 ///
-/// Safety invariants:
-/// - Bare mirrors live at `<mirrors_dir>/<org>/<repo>` and are never removed.
-/// - Read-only `.base` checkouts live at `<worktrees_dir>/<org>/.base/<repo>` and are never modified or removed.
-/// - Task worktrees live strictly at `<worktrees_dir>/<org>/<task>/<repo>`.
+/// Safety invariants (3-layer isolation):
+/// - Layer 1: Bare mirrors live at `<mirrors_dir>/<org>/<repo>` and are never mutated or attached to worktrees.
+/// - Layer 2: Standalone normal Git `.base` repositories live at `<worktrees_dir>/<org>/.base/<repo>`
+///   with `objects/info/alternates` pointing at the bare mirror and `worktree.useRelativePaths = true`.
+/// - Layer 3: Task worktrees live strictly at `<worktrees_dir>/<org>/<task>/<repo>` and attach to `.base`.
 #[derive(Clone)]
 pub struct WorktreeManager {
     layout: MirrorLayout,
@@ -144,16 +145,16 @@ impl WorktreeManager {
         validate_branch_name(branch)?;
         validate_git_ref(base_ref)?;
 
-        let bare_path = self.layout.bare_path(org, repo)?;
+        let base_path = self.layout.base_path(org, repo)?;
         let task_path = self.layout.task_path(org, task, repo)?;
         let lock_path = self.layout.lock_path(org, repo)?;
 
         let _lock = self.acquire_repo_lock(org, repo, lock_path).await?;
 
-        if !is_bare_git_repo(&bare_path) {
+        if !is_base_git_repo(&base_path) {
             return Err(DepotError::NotFound(format!(
-                "bare mirror for '{org}/{repo}' does not exist at {}",
-                bare_path.display()
+                ".base repository for '{org}/{repo}' does not exist or is not a standalone git repository at {}; sync the mirror first",
+                base_path.display()
             )));
         }
 
@@ -164,28 +165,27 @@ impl WorktreeManager {
             )));
         }
 
-        let base_rev_spec = format!("{base_ref}^{{commit}}");
-        let resolved_base = run_git(&bare_path, &["rev-parse", "--verify", &base_rev_spec])
-            .await
-            .map_err(|_| {
-                DepotError::NotFound(format!(
-                    "base_ref '{base_ref}' not found in mirror '{org}/{repo}'"
-                ))
-            })?;
-        let resolved_base = resolved_base.trim();
+        let resolved_base = resolve_base_ref(&base_path, base_ref).await.map_err(|_| {
+            DepotError::NotFound(format!(
+                "base_ref '{base_ref}' not found in .base repository '{org}/{repo}'"
+            ))
+        })?;
 
         let branch_ref = format!("refs/heads/{branch}");
         if run_git(
-            &bare_path,
+            &base_path,
             &["show-ref", "--verify", "--quiet", &branch_ref],
         )
         .await
         .is_ok()
         {
             return Err(DepotError::Conflict(format!(
-                "branch '{branch}' already exists in mirror '{org}/{repo}'"
+                "branch '{branch}' already exists in .base repository '{org}/{repo}'"
             )));
         }
+
+        // Ensure relative worktree paths are enabled on `.base` before attaching a task worktree.
+        run_git(&base_path, &["config", "worktree.useRelativePaths", "true"]).await?;
 
         if let Some(parent) = task_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -202,12 +202,12 @@ impl WorktreeManager {
             branch,
             base_ref,
             path = %task_path.display(),
-            "creating task worktree"
+            "creating task worktree from .base"
         );
 
         let add_res = run_git(
-            &bare_path,
-            &["worktree", "add", "-b", branch, task_str, resolved_base],
+            &base_path,
+            &["worktree", "add", "-b", branch, task_str, &resolved_base],
         )
         .await;
         if let Err(err) = add_res {
@@ -364,17 +364,17 @@ impl WorktreeManager {
             .to_str()
             .ok_or_else(|| DepotError::Worktree("task worktree path is not valid UTF-8".into()))?;
 
-        if is_bare_git_repo(&bare_path) {
+        if is_base_git_repo(&base_path) {
             if force {
-                run_git(&bare_path, &["worktree", "remove", "--force", task_str]).await?;
+                run_git(&base_path, &["worktree", "remove", "--force", task_str]).await?;
             } else {
-                run_git(&bare_path, &["worktree", "remove", task_str]).await?;
+                run_git(&base_path, &["worktree", "remove", task_str]).await?;
             }
-            run_git(&bare_path, &["worktree", "prune"]).await?;
+            run_git(&base_path, &["worktree", "prune"]).await?;
         } else {
             return Err(DepotError::NotFound(format!(
-                "bare mirror for '{org}/{repo}' does not exist at {}",
-                bare_path.display()
+                ".base repository for '{org}/{repo}' does not exist at {}",
+                base_path.display()
             )));
         }
 
@@ -421,8 +421,8 @@ impl WorktreeManager {
                 continue;
             }
 
-            let bare_path = self.layout.bare_path(&wt.org, &wt.repo)?;
-            let merged = is_commit_merged_into_default(&bare_path, &wt.head_sha).await;
+            let base_path = self.layout.base_path(&wt.org, &wt.repo)?;
+            let merged = is_commit_merged_into_default(&base_path, &wt.head_sha).await;
             let reason = if merged { "stale_merged" } else { "stale" }.to_string();
 
             if dry_run {
@@ -560,8 +560,26 @@ fn validate_git_ref(git_ref: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_bare_git_repo(path: &Path) -> bool {
-    path.is_dir() && path.join("HEAD").is_file() && path.join("objects").is_dir()
+fn is_base_git_repo(path: &Path) -> bool {
+    path.is_dir() && path.join(".git").is_dir()
+}
+
+/// Resolve `base_ref` cleanly against `.base`.
+///
+/// Prefers `refs/remotes/origin/<ref>` when given a plain branch name (like `main`),
+/// then falls back to verifying `<base_ref>^{commit}` directly (supporting `origin/main`,
+/// `HEAD`, full refs, tags, and commit SHAs).
+async fn resolve_base_ref(base_path: &Path, base_ref: &str) -> Result<String> {
+    if !base_ref.starts_with("refs/") && !base_ref.starts_with("origin/") && base_ref != "HEAD" {
+        let remote_spec = format!("refs/remotes/origin/{base_ref}^{{commit}}");
+        if let Ok(sha) = run_git(base_path, &["rev-parse", "--verify", &remote_spec]).await {
+            return Ok(sha.trim().to_string());
+        }
+    }
+
+    let rev_spec = format!("{base_ref}^{{commit}}");
+    let sha = run_git(base_path, &["rev-parse", "--verify", &rev_spec]).await?;
+    Ok(sha.trim().to_string())
 }
 
 async fn inspect_worktree(org: &str, repo: &str, task: &str, path: &Path) -> Result<WorktreeInfo> {
@@ -593,24 +611,39 @@ async fn is_worktree_dirty(path: &Path) -> Result<bool> {
     Ok(!out.trim().is_empty())
 }
 
-async fn is_commit_merged_into_default(bare_path: &Path, head_sha: &str) -> bool {
-    if !is_bare_git_repo(bare_path) {
+async fn is_commit_merged_into_default(base_path: &Path, head_sha: &str) -> bool {
+    if !is_base_git_repo(base_path) {
         return false;
     }
-    let default_target =
-        if let Ok(branch_out) = run_git(bare_path, &["symbolic-ref", "--short", "HEAD"]).await {
-            let branch = branch_out.trim();
-            if !branch.is_empty() {
-                format!("refs/heads/{branch}")
-            } else {
-                "HEAD".to_string()
-            }
-        } else {
-            "HEAD".to_string()
-        };
+    let default_target = if let Ok(sym) = run_git(
+        base_path,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )
+    .await
+    {
+        sym.trim().to_string()
+    } else if run_git(
+        base_path,
+        &["rev-parse", "--verify", "refs/remotes/origin/main"],
+    )
+    .await
+    .is_ok()
+    {
+        "refs/remotes/origin/main".to_string()
+    } else if run_git(
+        base_path,
+        &["rev-parse", "--verify", "refs/remotes/origin/master"],
+    )
+    .await
+    .is_ok()
+    {
+        "refs/remotes/origin/master".to_string()
+    } else {
+        "HEAD".to_string()
+    };
 
     run_git(
-        bare_path,
+        base_path,
         &["merge-base", "--is-ancestor", head_sha, &default_target],
     )
     .await
