@@ -32,6 +32,9 @@ pub struct Metrics {
     mcp_requests_total: IntCounterVec,
     bundles_generated_total: IntCounterVec,
     bundle_bytes_total: IntCounter,
+    artefact_ops_total: IntCounterVec,
+    artefact_bytes_total: IntCounterVec,
+    artefact_snapshots_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -240,6 +243,33 @@ impl Metrics {
         )?;
         registry.register(Box::new(bundle_bytes_total.clone()))?;
 
+        let artefact_ops_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_artefact_ops_total",
+                "Total number of stateful artefact operations by op and result",
+            ),
+            &["op", "result"],
+        )?;
+        registry.register(Box::new(artefact_ops_total.clone()))?;
+
+        let artefact_bytes_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_artefact_bytes_total",
+                "Total number of artefact bytes transferred by op",
+            ),
+            &["op"],
+        )?;
+        registry.register(Box::new(artefact_bytes_total.clone()))?;
+
+        let artefact_snapshots_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_artefact_snapshots_total",
+                "Total number of artefact snapshot operations by op",
+            ),
+            &["op"],
+        )?;
+        registry.register(Box::new(artefact_snapshots_total.clone()))?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -266,6 +296,9 @@ impl Metrics {
             mcp_requests_total,
             bundles_generated_total,
             bundle_bytes_total,
+            artefact_ops_total,
+            artefact_bytes_total,
+            artefact_snapshots_total,
         })
     }
 
@@ -411,6 +444,27 @@ impl Metrics {
         if bytes > 0 {
             self.bundle_bytes_total.inc_by(bytes);
         }
+    }
+
+    /// Increment the artefact operation counter.
+    pub fn record_artefact_op(&self, op: &str, result: &str) {
+        self.artefact_ops_total
+            .with_label_values(&[op, result])
+            .inc();
+    }
+
+    /// Add transferred artefact bytes for `op`.
+    pub fn record_artefact_bytes(&self, op: &str, bytes: u64) {
+        if bytes > 0 {
+            self.artefact_bytes_total
+                .with_label_values(&[op])
+                .inc_by(bytes);
+        }
+    }
+
+    /// Increment the artefact snapshot operation counter.
+    pub fn record_artefact_snapshot(&self, op: &str) {
+        self.artefact_snapshots_total.with_label_values(&[op]).inc();
     }
     /// Encode all registered metrics in Prometheus text exposition format.
     pub fn render_text(&self) -> Result<String, prometheus::Error> {

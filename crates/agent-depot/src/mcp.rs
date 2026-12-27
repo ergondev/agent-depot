@@ -1,12 +1,15 @@
 //! Stateless Streamable HTTP MCP server types, protocol constants, and
 //! multi-layer default-deny ACL evaluation.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+use crate::artefacts::{CreateSnapshotRequest, ResolveArtefactMountRequest};
 use crate::client::{DepotClient, MirrorSyncParams};
 use crate::error::{DepotError, Result};
 use crate::worktrees::CreateWorktreeParams;
@@ -34,6 +37,15 @@ pub const TOOL_TRIGGER_BACKUP: &str = "depot_trigger_backup";
 pub const TOOL_LIST_BACKUPS: &str = "depot_list_backups";
 pub const TOOL_GENERATE_BUNDLE: &str = "depot_generate_bundle";
 pub const TOOL_GET_BUNDLE_MANIFEST: &str = "depot_get_bundle_manifest";
+pub const TOOL_ARTEFACT_LIST: &str = "artefact_list";
+pub const TOOL_ARTEFACT_SNAPSHOT_CREATE: &str = "artefact_snapshot_create";
+pub const TOOL_ARTEFACT_SNAPSHOT_RESTORE: &str = "artefact_snapshot_restore";
+pub const TOOL_ARTEFACT_MOUNT_RESOLVE: &str = "artefact_mount_resolve";
+
+/// ACL scope granted for read-only artefact operations.
+pub const SCOPE_ARTEFACTS_READ: &str = "artefacts:read";
+/// ACL scope granted for write/snapshot/restore artefact operations.
+pub const SCOPE_ARTEFACTS_WRITE: &str = "artefacts:write";
 
 /// All supported MCP tool names.
 pub const ALL_MCP_TOOLS: &[&str] = &[
@@ -50,6 +62,10 @@ pub const ALL_MCP_TOOLS: &[&str] = &[
     TOOL_LIST_BACKUPS,
     TOOL_GENERATE_BUNDLE,
     TOOL_GET_BUNDLE_MANIFEST,
+    TOOL_ARTEFACT_LIST,
+    TOOL_ARTEFACT_SNAPSHOT_CREATE,
+    TOOL_ARTEFACT_SNAPSHOT_RESTORE,
+    TOOL_ARTEFACT_MOUNT_RESOLVE,
 ];
 
 /// Destructive MCP tools that require explicit `write` or `admin` role.
@@ -58,6 +74,7 @@ pub const DESTRUCTIVE_MCP_TOOLS: &[&str] = &[
     TOOL_SWEEP_WORKTREES,
     TOOL_CACHE_EVICT,
     TOOL_TRIGGER_BACKUP,
+    TOOL_ARTEFACT_SNAPSHOT_RESTORE,
 ];
 
 /// Authorization role assigned to an MCP principal.
@@ -174,18 +191,34 @@ impl McpPrincipal {
         if self.allowed_tools.is_empty() {
             return false;
         }
-        let tool_allowed = self
-            .allowed_tools
-            .iter()
-            .any(|pattern| pattern == "*" || pattern == tool);
+        let tool_allowed = self.allowed_tools.iter().any(|pattern| {
+            pattern == "*"
+                || pattern == tool
+                || (pattern == SCOPE_ARTEFACTS_READ
+                    && matches!(tool, TOOL_ARTEFACT_LIST | TOOL_ARTEFACT_MOUNT_RESOLVE))
+                || (pattern == SCOPE_ARTEFACTS_WRITE
+                    && matches!(
+                        tool,
+                        TOOL_ARTEFACT_LIST
+                            | TOOL_ARTEFACT_MOUNT_RESOLVE
+                            | TOOL_ARTEFACT_SNAPSHOT_CREATE
+                            | TOOL_ARTEFACT_SNAPSHOT_RESTORE
+                    ))
+        });
         if !tool_allowed {
             return false;
         }
         if is_destructive_tool(tool) && !self.role.can_write() {
             return false;
         }
-        if tool == TOOL_SYNC_MIRROR || tool == TOOL_CREATE_WORKTREE || tool == TOOL_GENERATE_BUNDLE
-        {
+        if matches!(
+            tool,
+            TOOL_SYNC_MIRROR
+                | TOOL_CREATE_WORKTREE
+                | TOOL_GENERATE_BUNDLE
+                | TOOL_ARTEFACT_SNAPSHOT_CREATE
+                | TOOL_ARTEFACT_SNAPSHOT_RESTORE
+        ) {
             return self.role.can_write();
         }
         true
@@ -560,6 +593,72 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
+        json!({
+            "name": TOOL_ARTEFACT_LIST,
+            "description": "List bucket-backed artefact objects within a namespace (requires artefacts:read).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["namespace"],
+                "properties": {
+                    "namespace": { "type": "string" },
+                    "prefix": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_ARTEFACT_SNAPSHOT_CREATE,
+            "description": "Create a content-addressed directory snapshot manifest (requires artefacts:write and write/admin role).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["namespace", "source_dir"],
+                "properties": {
+                    "namespace": { "type": "string" },
+                    "source_dir": { "type": "string" },
+                    "snapshot_id": { "type": "string" },
+                    "parent_snapshot_id": { "type": "string" },
+                    "volume": { "type": "string" },
+                    "git_repo": { "type": "string" },
+                    "git_ref": { "type": "string" },
+                    "git_bundle_uri": { "type": "string" },
+                    "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_ARTEFACT_SNAPSHOT_RESTORE,
+            "description": "Restore a snapshot manifest into target_dir (destructive; requires artefacts:write and write/admin role).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["namespace", "snapshot_id", "target_dir"],
+                "properties": {
+                    "namespace": { "type": "string" },
+                    "snapshot_id": { "type": "string" },
+                    "target_dir": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        }),
+        json!({
+            "name": TOOL_ARTEFACT_MOUNT_RESOLVE,
+            "description": "Resolve a mounted parent access plan for a stateful artefact namespace (requires artefacts:read).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["namespace"],
+                "properties": {
+                    "namespace": { "type": "string" },
+                    "mount_root": { "type": "string" },
+                    "snapshot_id": { "type": "string" },
+                    "read_only": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
     ]
 }
 
@@ -918,6 +1017,61 @@ async fn execute_tool(
             ensure_repo_allowed(principal, &org, &repo)?;
             let manifest = client.get_bundle_manifest(&org, &repo).await?;
             Ok(serde_json::to_value(manifest)?)
+        }
+        TOOL_ARTEFACT_LIST => {
+            let namespace = req_str(&args, "namespace")?;
+            let prefix = opt_str(&args, "prefix");
+            let objects = client.list_artefacts(&namespace, prefix).await?;
+            Ok(json!({ "objects": objects }))
+        }
+        TOOL_ARTEFACT_SNAPSHOT_CREATE => {
+            let namespace = req_str(&args, "namespace")?;
+            let source_dir = PathBuf::from(req_str(&args, "source_dir")?);
+            let labels = args
+                .get("labels")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .unwrap_or_default();
+            let req = CreateSnapshotRequest {
+                namespace,
+                source_dir,
+                snapshot_id: opt_str(&args, "snapshot_id").map(ToOwned::to_owned),
+                parent_snapshot_id: opt_str(&args, "parent_snapshot_id").map(ToOwned::to_owned),
+                volume: opt_str(&args, "volume").map(ToOwned::to_owned),
+                git_repo: opt_str(&args, "git_repo").map(ToOwned::to_owned),
+                git_ref: opt_str(&args, "git_ref").map(ToOwned::to_owned),
+                git_bundle_uri: opt_str(&args, "git_bundle_uri").map(ToOwned::to_owned),
+                labels,
+            };
+            let manifest = client.create_artefact_snapshot(&req).await?;
+            Ok(serde_json::to_value(manifest)?)
+        }
+        TOOL_ARTEFACT_SNAPSHOT_RESTORE => {
+            let namespace = req_str(&args, "namespace")?;
+            let snapshot_id = req_str(&args, "snapshot_id")?;
+            let target_dir = PathBuf::from(req_str(&args, "target_dir")?);
+            let report = client
+                .restore_artefact_snapshot(&namespace, &snapshot_id, &target_dir)
+                .await?;
+            Ok(serde_json::to_value(report)?)
+        }
+        TOOL_ARTEFACT_MOUNT_RESOLVE => {
+            let namespace = req_str(&args, "namespace")?;
+            let req = ResolveArtefactMountRequest {
+                namespace,
+                mount_root: opt_str(&args, "mount_root").map(PathBuf::from),
+                snapshot_id: opt_str(&args, "snapshot_id").map(ToOwned::to_owned),
+                read_only: args
+                    .get("read_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let plan = client.resolve_artefact_mount(&req).await?;
+            Ok(serde_json::to_value(plan)?)
         }
         other => Err(DepotError::Mcp(format!("unknown MCP tool '{other}'"))),
     }

@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_depot_proto::v1::depot_service_client::DepotServiceClient;
@@ -16,6 +17,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tonic::transport::Channel;
 
+use crate::artefacts::{
+    ArtefactManager, ArtefactMountPlan, ArtefactObjectMeta, ArtefactSnapshotManifest,
+    CreateSnapshotRequest, ResolveArtefactMountRequest, RestoreSnapshotReport,
+};
 use crate::backup::{BackupManager, BackupManifest};
 use crate::bundles::{BundleEntry, BundleKind, BundleManager, BundleManifest};
 use crate::cache::{CacheStats, CargoSparseCache, EvictionReport, NpmCache, OciCache};
@@ -129,6 +134,49 @@ pub trait DepotClient: Send + Sync {
 
     /// Fetch the persisted Git `bundle-uri` manifest for `org`/`repo`.
     async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest>;
+
+    /// List artefact objects in `namespace`, optionally filtered by key prefix.
+    async fn list_artefacts(
+        &self,
+        namespace: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<ArtefactObjectMeta>>;
+
+    /// Upload a namespaced artefact object.
+    async fn put_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<ArtefactObjectMeta>;
+
+    /// Download a namespaced artefact object and its metadata.
+    async fn get_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<(Vec<u8>, ArtefactObjectMeta)>;
+
+    /// Create a content-addressed directory snapshot manifest.
+    async fn create_artefact_snapshot(
+        &self,
+        req: &CreateSnapshotRequest,
+    ) -> Result<ArtefactSnapshotManifest>;
+
+    /// Restore a snapshot manifest into `target_dir`.
+    async fn restore_artefact_snapshot(
+        &self,
+        namespace: &str,
+        snapshot_id: &str,
+        target_dir: &Path,
+    ) -> Result<RestoreSnapshotReport>;
+
+    /// Resolve a mounted parent access plan for a namespace.
+    async fn resolve_artefact_mount(
+        &self,
+        req: &ResolveArtefactMountRequest,
+    ) -> Result<ArtefactMountPlan>;
 }
 
 /// In-process Rust embedding client for `agent-depot` (zero network hop).
@@ -143,6 +191,7 @@ pub struct EmbeddedDepotClient {
     oci_cache: OciCache,
     backups: BackupManager,
     bundles: Option<BundleManager>,
+    artefacts: Option<ArtefactManager>,
     default_cache_max_bytes: Option<u64>,
 }
 
@@ -170,6 +219,7 @@ impl EmbeddedDepotClient {
             oci_cache,
             backups,
             bundles: None,
+            artefacts: None,
             default_cache_max_bytes,
         }
     }
@@ -177,6 +227,12 @@ impl EmbeddedDepotClient {
     /// Attach a [`BundleManager`] so `generate_bundle` and `get_bundle_manifest` run in-process.
     pub fn with_bundles(mut self, bundles: BundleManager) -> Self {
         self.bundles = Some(bundles);
+        self
+    }
+
+    /// Attach an [`ArtefactManager`] so artefact/snapshot/mount methods run in-process.
+    pub fn with_artefacts(mut self, artefacts: ArtefactManager) -> Self {
+        self.artefacts = Some(artefacts);
         self
     }
 }
@@ -322,6 +378,77 @@ impl DepotClient for EmbeddedDepotClient {
             .get_manifest(org, repo)
             .await?
             .ok_or_else(|| DepotError::NotFound(format!("no bundle manifest for '{org}/{repo}'")))
+    }
+
+    async fn list_artefacts(
+        &self,
+        namespace: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<ArtefactObjectMeta>> {
+        let artefacts = self.artefacts.as_ref().ok_or_else(|| {
+            DepotError::Internal("ArtefactManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        artefacts.list_objects(namespace, prefix).await
+    }
+
+    async fn put_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<ArtefactObjectMeta> {
+        let artefacts = self.artefacts.as_ref().ok_or_else(|| {
+            DepotError::Internal("ArtefactManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        artefacts
+            .put_object(namespace, key, bytes, content_type)
+            .await
+    }
+
+    async fn get_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<(Vec<u8>, ArtefactObjectMeta)> {
+        let artefacts = self.artefacts.as_ref().ok_or_else(|| {
+            DepotError::Internal("ArtefactManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        artefacts.get_object(namespace, key).await
+    }
+
+    async fn create_artefact_snapshot(
+        &self,
+        req: &CreateSnapshotRequest,
+    ) -> Result<ArtefactSnapshotManifest> {
+        let artefacts = self.artefacts.as_ref().ok_or_else(|| {
+            DepotError::Internal("ArtefactManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        artefacts.create_snapshot(req.clone()).await
+    }
+
+    async fn restore_artefact_snapshot(
+        &self,
+        namespace: &str,
+        snapshot_id: &str,
+        target_dir: &Path,
+    ) -> Result<RestoreSnapshotReport> {
+        let artefacts = self.artefacts.as_ref().ok_or_else(|| {
+            DepotError::Internal("ArtefactManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        artefacts
+            .restore_snapshot(namespace, snapshot_id, target_dir)
+            .await
+    }
+
+    async fn resolve_artefact_mount(
+        &self,
+        req: &ResolveArtefactMountRequest,
+    ) -> Result<ArtefactMountPlan> {
+        let artefacts = self.artefacts.as_ref().ok_or_else(|| {
+            DepotError::Internal("ArtefactManager is not attached to EmbeddedDepotClient".into())
+        })?;
+        artefacts.resolve_mount(req.clone())
     }
 }
 
@@ -851,6 +978,181 @@ impl DepotHttpClient {
         }
         Ok(resp.json().await?)
     }
+
+    /// Call `GET /v1/artefacts/{namespace}`.
+    pub async fn list_artefacts(
+        &self,
+        namespace: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<ArtefactObjectMeta>> {
+        let mut req = self
+            .http
+            .get(format!("{}/v1/artefacts/{namespace}", self.base_url));
+        if let Some(p) = prefix.filter(|s| !s.is_empty()) {
+            req = req.query(&[("prefix", p)]);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            objects: Vec<ArtefactObjectMeta>,
+        }
+        Ok(resp.json::<Envelope>().await?.objects)
+    }
+
+    /// Call `PUT /v1/artefacts/{namespace}/{key}`.
+    pub async fn put_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<ArtefactObjectMeta> {
+        let resp = self
+            .http
+            .put(format!("{}/v1/artefacts/{namespace}/{key}", self.base_url))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `GET /v1/artefacts/{namespace}/{key}`.
+    pub async fn get_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<(Vec<u8>, ArtefactObjectMeta)> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/artefacts/{namespace}/{key}", self.base_url))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let sha256 = resp
+            .headers()
+            .get("x-artefact-sha256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let body = resp.bytes().await?.to_vec();
+        let size_bytes = body.len() as u64;
+        let meta = ArtefactObjectMeta {
+            namespace: namespace.to_string(),
+            key: key.to_string(),
+            sha256,
+            size_bytes,
+            content_type,
+            updated_at: Utc::now(),
+        };
+        Ok((body, meta))
+    }
+
+    /// Call `POST /v1/artefacts/snapshots`.
+    pub async fn create_artefact_snapshot(
+        &self,
+        req: &CreateSnapshotRequest,
+    ) -> Result<ArtefactSnapshotManifest> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/artefacts/snapshots", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `POST /v1/artefacts/snapshots/{namespace}/{snapshot_id}/restore`.
+    pub async fn restore_artefact_snapshot(
+        &self,
+        namespace: &str,
+        snapshot_id: &str,
+        target_dir: &Path,
+    ) -> Result<RestoreSnapshotReport> {
+        #[derive(Serialize)]
+        struct Body {
+            target_dir: PathBuf,
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/v1/artefacts/snapshots/{namespace}/{snapshot_id}/restore",
+                self.base_url
+            ))
+            .json(&Body {
+                target_dir: target_dir.to_path_buf(),
+            })
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `POST /v1/artefacts/mounts/resolve`.
+    pub async fn resolve_artefact_mount(
+        &self,
+        req: &ResolveArtefactMountRequest,
+    ) -> Result<ArtefactMountPlan> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/artefacts/mounts/resolve", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
 }
 
 #[async_trait]
@@ -938,6 +1240,56 @@ impl DepotClient for DepotHttpClient {
 
     async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest> {
         self.get_bundle_manifest(org, repo).await
+    }
+
+    async fn list_artefacts(
+        &self,
+        namespace: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<ArtefactObjectMeta>> {
+        self.list_artefacts(namespace, prefix).await
+    }
+
+    async fn put_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<ArtefactObjectMeta> {
+        self.put_artefact(namespace, key, bytes, content_type).await
+    }
+
+    async fn get_artefact(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<(Vec<u8>, ArtefactObjectMeta)> {
+        self.get_artefact(namespace, key).await
+    }
+
+    async fn create_artefact_snapshot(
+        &self,
+        req: &CreateSnapshotRequest,
+    ) -> Result<ArtefactSnapshotManifest> {
+        self.create_artefact_snapshot(req).await
+    }
+
+    async fn restore_artefact_snapshot(
+        &self,
+        namespace: &str,
+        snapshot_id: &str,
+        target_dir: &Path,
+    ) -> Result<RestoreSnapshotReport> {
+        self.restore_artefact_snapshot(namespace, snapshot_id, target_dir)
+            .await
+    }
+
+    async fn resolve_artefact_mount(
+        &self,
+        req: &ResolveArtefactMountRequest,
+    ) -> Result<ArtefactMountPlan> {
+        self.resolve_artefact_mount(req).await
     }
 }
 
@@ -1476,6 +1828,67 @@ impl DepotClient for DepotGrpcClient {
     async fn get_bundle_manifest(&self, org: &str, repo: &str) -> Result<BundleManifest> {
         let mut this = self.clone();
         DepotGrpcClient::get_bundle_manifest(&mut this, org, repo).await
+    }
+
+    async fn list_artefacts(
+        &self,
+        _namespace: &str,
+        _prefix: Option<&str>,
+    ) -> Result<Vec<ArtefactObjectMeta>> {
+        Err(DepotError::Internal(
+            "artefact operations are currently supported via HTTP or embedded client".into(),
+        ))
+    }
+
+    async fn put_artefact(
+        &self,
+        _namespace: &str,
+        _key: &str,
+        _bytes: Vec<u8>,
+        _content_type: &str,
+    ) -> Result<ArtefactObjectMeta> {
+        Err(DepotError::Internal(
+            "artefact operations are currently supported via HTTP or embedded client".into(),
+        ))
+    }
+
+    async fn get_artefact(
+        &self,
+        _namespace: &str,
+        _key: &str,
+    ) -> Result<(Vec<u8>, ArtefactObjectMeta)> {
+        Err(DepotError::Internal(
+            "artefact operations are currently supported via HTTP or embedded client".into(),
+        ))
+    }
+
+    async fn create_artefact_snapshot(
+        &self,
+        _req: &CreateSnapshotRequest,
+    ) -> Result<ArtefactSnapshotManifest> {
+        Err(DepotError::Internal(
+            "artefact operations are currently supported via HTTP or embedded client".into(),
+        ))
+    }
+
+    async fn restore_artefact_snapshot(
+        &self,
+        _namespace: &str,
+        _snapshot_id: &str,
+        _target_dir: &Path,
+    ) -> Result<RestoreSnapshotReport> {
+        Err(DepotError::Internal(
+            "artefact operations are currently supported via HTTP or embedded client".into(),
+        ))
+    }
+
+    async fn resolve_artefact_mount(
+        &self,
+        _req: &ResolveArtefactMountRequest,
+    ) -> Result<ArtefactMountPlan> {
+        Err(DepotError::Internal(
+            "artefact operations are currently supported via HTTP or embedded client".into(),
+        ))
     }
 }
 

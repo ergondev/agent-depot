@@ -6,9 +6,9 @@ use std::time::Instant;
 use tokio::sync::Notify;
 
 use agent_depot::{
-    BackupManager, BundleManager, CargoSparseCache, Config, IconStore, LfsStore, MirrorManager,
-    NodeStatus, NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION, WorktreeManager,
-    build_object_store,
+    ArtefactManager, BackupManager, BundleManager, CargoSparseCache, Config, IconStore, LfsStore,
+    MirrorManager, NodeStatus, NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION,
+    WorktreeManager, build_object_store,
 };
 
 use crate::metrics::Metrics;
@@ -41,6 +41,7 @@ struct AppStateInner {
     backups: BackupManager,
     bundles: BundleManager,
     lfs: LfsStore,
+    artefacts: ArtefactManager,
 }
 
 impl AppState {
@@ -114,6 +115,7 @@ impl AppState {
             .with_max_chain_length(config.sync.bundle_max_chain_length)
             .with_bundle_uri_base_url(config.sync.bundle_uri_base_url.clone());
         let lfs = LfsStore::new(object_store.clone(), config.lfs.max_object_bytes);
+        let artefacts = ArtefactManager::new(object_store.clone(), config.artefacts.clone());
 
         Ok(Self {
             inner: Arc::new(AppStateInner {
@@ -136,6 +138,7 @@ impl AppState {
                 backups,
                 bundles,
                 lfs,
+                artefacts,
             }),
         })
     }
@@ -229,6 +232,11 @@ impl AppState {
     /// Borrow the bucket-backed Git LFS [`LfsStore`].
     pub fn lfs(&self) -> &LfsStore {
         &self.inner.lfs
+    }
+
+    /// Borrow the bucket-backed stateful [`ArtefactManager`].
+    pub fn artefacts(&self) -> &ArtefactManager {
+        &self.inner.artefacts
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.

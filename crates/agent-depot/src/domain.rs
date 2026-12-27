@@ -127,6 +127,25 @@ pub struct CacheEntry {
     pub last_accessed_at: DateTime<Utc>,
 }
 
+/// Hydration strategy for mounted parent artefact access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtefactHydrationMode {
+    /// Mount the parent directory directly without restoring blobs.
+    MountedParent,
+    /// Restore a snapshot manifest into the target directory before use.
+    SnapshotRestore,
+}
+
+impl fmt::Display for ArtefactHydrationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MountedParent => write!(f, "mounted_parent"),
+            Self::SnapshotRestore => write!(f, "snapshot_restore"),
+        }
+    }
+}
+
 /// Synchronization topology mode for an `agent-depot` node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

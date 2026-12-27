@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 
 use agent_depot::ProbeResponse;
 
+use crate::artefacts_service;
 use crate::backup_service;
 use crate::bundles_service;
 use crate::cache_service;
@@ -48,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .merge(backup_service::routes())
         .merge(bundles_service::routes())
         .merge(lfs_service::routes())
+        .merge(artefacts_service::routes())
         .merge(mcp_service::routes())
         .route("/webhooks/github", post(handle_github_webhook))
         .route("/webhooks/gitlab", post(handle_gitlab_webhook))

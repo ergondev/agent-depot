@@ -51,6 +51,10 @@ pub enum DepotError {
     #[error("lfs error: {0}")]
     Lfs(String),
 
+    /// Stateful artefact storage, snapshot, or mount planning error.
+    #[error("artefact error: {0}")]
+    Artefact(String),
+
     /// MCP protocol or ACL denial error.
     #[error("mcp error: {0}")]
     Mcp(String),

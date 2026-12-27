@@ -1,5 +1,6 @@
 //! Standalone HTTP and gRPC daemon runtime for `agent-depot`.
 
+pub mod artefacts_service;
 pub mod backup_service;
 pub mod bundles_service;
 pub mod cache_service;
