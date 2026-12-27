@@ -10,13 +10,14 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::artefacts::{CreateSnapshotRequest, ResolveArtefactMountRequest};
+use crate::catalogue_classes::canonical_file_classes;
 use crate::client::{DepotClient, MirrorSyncParams};
 use crate::error::{DepotError, Result};
 use crate::project_access::{
     PROJECT_ACCESS_SCHEMA_VERSION, ProjectAccessCaller, ProjectAccessOperation,
     ProjectAccessPolicy, evaluate_project_access,
 };
-use crate::scratch::ResolveScratchRequest;
+use crate::scratch::{ResolveScratchRequest, STORAGE_CATALOGUE_SCHEMA_VERSION};
 use crate::worktrees::CreateWorktreeParams;
 
 /// Latest supported MCP protocol revision.
@@ -47,6 +48,7 @@ pub const TOOL_ARTEFACT_SNAPSHOT_CREATE: &str = "artefact_snapshot_create";
 pub const TOOL_ARTEFACT_SNAPSHOT_RESTORE: &str = "artefact_snapshot_restore";
 pub const TOOL_ARTEFACT_MOUNT_RESOLVE: &str = "artefact_mount_resolve";
 pub const TOOL_STORAGE_CONTRACT_GET: &str = "storage_contract_get";
+pub const TOOL_STORAGE_FILE_CLASSES_LIST: &str = "storage_file_classes_list";
 pub const TOOL_SCRATCH_CONTRACT_RESOLVE: &str = "scratch_contract_resolve";
 pub const TOOL_PROJECT_BUCKET_ACCESS_CHECK: &str = "project_bucket_access_check";
 
@@ -77,6 +79,7 @@ pub const ALL_MCP_TOOLS: &[&str] = &[
     TOOL_ARTEFACT_SNAPSHOT_RESTORE,
     TOOL_ARTEFACT_MOUNT_RESOLVE,
     TOOL_STORAGE_CONTRACT_GET,
+    TOOL_STORAGE_FILE_CLASSES_LIST,
     TOOL_SCRATCH_CONTRACT_RESOLVE,
     TOOL_PROJECT_BUCKET_ACCESS_CHECK,
 ];
@@ -258,6 +261,7 @@ impl McpPrincipal {
                     && matches!(
                         tool,
                         TOOL_STORAGE_CONTRACT_GET
+                            | TOOL_STORAGE_FILE_CLASSES_LIST
                             | TOOL_SCRATCH_CONTRACT_RESOLVE
                             | TOOL_PROJECT_BUCKET_ACCESS_CHECK
                     ))
@@ -729,6 +733,16 @@ pub fn tool_definitions() -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
         json!({
+            "name": TOOL_STORAGE_FILE_CLASSES_LIST,
+            "description": "Return the canonical 14-class storage file lifecycle registry (requires contracts:read).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
             "name": TOOL_SCRATCH_CONTRACT_RESOLVE,
             "description": "Resolve and validate an ephemeral /scratch contract (requires contracts:read).",
             "inputSchema": {
@@ -1186,6 +1200,10 @@ async fn execute_tool(
             let contract = client.storage_contract().await?;
             Ok(serde_json::to_value(contract)?)
         }
+        TOOL_STORAGE_FILE_CLASSES_LIST => Ok(json!({
+            "schema_version": STORAGE_CATALOGUE_SCHEMA_VERSION,
+            "file_classes": canonical_file_classes(),
+        })),
         TOOL_SCRATCH_CONTRACT_RESOLVE => {
             let req = ResolveScratchRequest {
                 session_id: opt_str(&args, "session_id").map(ToOwned::to_owned),

@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_depot::{
-    Config, CreateSnapshotRequest, CreateWorktreeParams, DepotClient, DepotGrpcClient,
-    DepotHttpClient, LogFormat, MirrorSyncParams, ObservabilityConfig, ResolveArtefactMountRequest,
-    ResolveScratchRequest, SyncMode, VERSION, canonical_storage_catalogue,
-    resolve_scratch_contract, validate_mounts_against_protected, verify_scratch_marker,
+    Config, CreateSnapshotRequest, CreateWorktreeParams, CrossNodeTransferManifest, DepotClient,
+    DepotGrpcClient, DepotHttpClient, LogFormat, MirrorSyncParams, ObservabilityConfig,
+    ResolveArtefactMountRequest, ResolveScratchRequest, STORAGE_CATALOGUE_SCHEMA_VERSION, SyncMode,
+    VERSION, canonical_file_classes, canonical_storage_catalogue, resolve_scratch_contract,
+    validate_mounts_against_protected, validate_transfer_manifest, verify_scratch_marker,
     write_scratch_marker,
 };
 use agent_depot_server::DepotServer;
@@ -166,6 +167,16 @@ enum ContractsCommands {
         /// Absolute mount paths to validate.
         #[arg(required = true)]
         paths: Vec<String>,
+    },
+
+    /// Print the canonical 14-class storage file lifecycle registry as JSON.
+    FileClasses,
+
+    /// Validate a cross-node transfer manifest JSON file.
+    ValidateTransferManifest {
+        /// Path to a transfer-manifest-v1 JSON file.
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 
@@ -1139,6 +1150,21 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                         "mount overlap validation failed".to_string(),
                     ));
                 }
+            }
+            ContractsCommands::FileClasses => {
+                print_json(&serde_json::json!({
+                    "schema_version": STORAGE_CATALOGUE_SCHEMA_VERSION,
+                    "file_classes": canonical_file_classes(),
+                }))?;
+            }
+            ContractsCommands::ValidateTransferManifest { file } => {
+                let raw = std::fs::read_to_string(&file)?;
+                let manifest: CrossNodeTransferManifest = serde_json::from_str(&raw)?;
+                validate_transfer_manifest(&manifest)?;
+                print_json(&serde_json::json!({
+                    "valid": true,
+                    "transfer_id": manifest.transfer_id,
+                }))?;
             }
         },
         Commands::Scratch { action } => match action {
