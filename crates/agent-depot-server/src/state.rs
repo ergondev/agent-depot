@@ -7,8 +7,8 @@ use tokio::sync::Notify;
 
 use agent_depot::{
     ArtefactManager, BackupManager, BundleManager, CargoSparseCache, Config, IconStore, LfsStore,
-    MirrorManager, NodeStatus, NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION,
-    WorktreeManager, build_object_store,
+    MirrorManager, NodeStatus, NpmCache, ObjectStore, OciCache, ProjectionConfig, SharedBuildCache,
+    VERSION, WorktreeManager, build_object_store,
 };
 
 use crate::metrics::Metrics;
@@ -33,6 +33,7 @@ struct AppStateInner {
     cargo_cache: CargoSparseCache,
     npm_cache: NpmCache,
     oci_cache: OciCache,
+    build_cache: SharedBuildCache,
     webhooks: WebhookRegistry,
     reconcile_queue: ReconcileQueue,
     icon_store: IconStore,
@@ -116,6 +117,12 @@ impl AppState {
             .with_bundle_uri_base_url(config.sync.bundle_uri_base_url.clone());
         let lfs = LfsStore::new(object_store.clone(), config.lfs.max_object_bytes);
         let artefacts = ArtefactManager::new(object_store.clone(), config.artefacts.clone());
+        let build_cache = SharedBuildCache::new(
+            &config.storage.cache_dir,
+            config.cache.sharing.clone(),
+            Some(object_store.clone()),
+            config.cache.max_bytes,
+        );
 
         Ok(Self {
             inner: Arc::new(AppStateInner {
@@ -130,6 +137,7 @@ impl AppState {
                 cargo_cache,
                 npm_cache,
                 oci_cache,
+                build_cache,
                 webhooks,
                 reconcile_queue,
                 icon_store,
@@ -187,6 +195,11 @@ impl AppState {
     /// Borrow the OCI Distribution Spec v2 pull-through cache.
     pub fn oci_cache(&self) -> &OciCache {
         &self.inner.oci_cache
+    }
+
+    /// Borrow the cross-node tiered shared build cache.
+    pub fn build_cache(&self) -> &SharedBuildCache {
+        &self.inner.build_cache
     }
 
     /// Borrow the configured webhook registry.

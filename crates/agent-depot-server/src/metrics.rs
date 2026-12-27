@@ -24,6 +24,8 @@ pub struct Metrics {
     cache_requests_total: IntCounterVec,
     cache_stored_bytes: IntGauge,
     cache_upstream_duration_seconds: HistogramVec,
+    cache_tier_hits_total: IntCounterVec,
+    cache_cross_node_bytes_total: IntCounterVec,
     backups_total: IntCounterVec,
     lfs_requests_total: IntCounterVec,
     lfs_bytes_total: IntCounterVec,
@@ -177,6 +179,24 @@ impl Metrics {
         )?;
         registry.register(Box::new(cache_upstream_duration_seconds.clone()))?;
 
+        let cache_tier_hits_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_cache_tier_hits_total",
+                "Total number of cache hits by ecosystem and serving tier",
+            ),
+            &["ecosystem", "tier"],
+        )?;
+        registry.register(Box::new(cache_tier_hits_total.clone()))?;
+
+        let cache_cross_node_bytes_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_cache_cross_node_bytes_total",
+                "Total bytes transferred across nodes for shared build cache by direction",
+            ),
+            &["direction"],
+        )?;
+        registry.register(Box::new(cache_cross_node_bytes_total.clone()))?;
+
         let backups_total = IntCounterVec::new(
             Opts::new(
                 "agent_depot_backups_total",
@@ -288,6 +308,8 @@ impl Metrics {
             cache_requests_total,
             cache_stored_bytes,
             cache_upstream_duration_seconds,
+            cache_tier_hits_total,
+            cache_cross_node_bytes_total,
             backups_total,
             lfs_requests_total,
             lfs_bytes_total,
@@ -394,6 +416,22 @@ impl Metrics {
         self.cache_upstream_duration_seconds
             .with_label_values(&[ecosystem])
             .observe(duration_seconds);
+    }
+
+    /// Increment the tiered cache hit counter for `ecosystem` and `tier`.
+    pub fn record_cache_tier_hit(&self, ecosystem: &str, tier: &str) {
+        self.cache_tier_hits_total
+            .with_label_values(&[ecosystem, tier])
+            .inc();
+    }
+
+    /// Add cross-node shared cache bytes transferred for `direction` (`rx` or `tx`).
+    pub fn record_cache_cross_node_bytes(&self, direction: &str, bytes: u64) {
+        if bytes > 0 {
+            self.cache_cross_node_bytes_total
+                .with_label_values(&[direction])
+                .inc_by(bytes);
+        }
     }
 
     /// Increment the git archive backup counter.

@@ -32,21 +32,24 @@ pub use bundles::{
     BundleManager, BundleManifest, DEFAULT_MAX_CHAIN_LENGTH,
 };
 pub use cache::{
-    BearerChallenge, CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM, CACHE_BACKEND_OCI, CacheFetchResponse,
-    CacheOutcome, CacheStats, CargoSparseCache, DEFAULT_CARGO_DOWNLOAD_URL,
-    DEFAULT_CARGO_INDEX_URL, DEFAULT_NPM_REGISTRY_URL, DEFAULT_OCI_REGISTRY_URL,
-    DOCKER_CONTENT_DIGEST_HEADER, DOCKER_DISTRIBUTION_API_VERSION_HEADER, DiskCacheStore,
-    EvictionReport, NpmCache, OciCache, OciFetchResponse, normalize_package_name,
-    parse_bearer_challenge, parse_sha256_digest, rewrite_packument_tarballs,
+    BearerChallenge, CACHE_BACKEND_BUILD, CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM,
+    CACHE_BACKEND_OCI, CacheFetchResponse, CacheFetchResult, CacheOutcome, CacheStats, CacheTier,
+    CargoSparseCache, DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL,
+    DEFAULT_NPM_REGISTRY_URL, DEFAULT_OCI_REGISTRY_URL, DOCKER_CONTENT_DIGEST_HEADER,
+    DOCKER_DISTRIBUTION_API_VERSION_HEADER, DiskCacheStore, EvictionReport, NpmCache, OciCache,
+    OciFetchResponse, SharedBuildCache, SharedBuildCacheStats, extract_bearer_token, is_sha256_hex,
+    matches_write_token, normalize_package_name, parse_bearer_challenge, parse_sha256_digest,
+    rewrite_packument_tarballs, validate_build_digest, validate_build_tool, validate_trust_domain,
 };
 pub use client::{
     DepotClient, DepotGrpcClient, DepotHttpClient, DepotNodeClient, EmbeddedDepotClient,
     MirrorSyncParams, MirrorSyncResult, ProbeResponse,
 };
 pub use config::{
-    ArtefactConfig, BackupConfig, CacheConfig, CargoCacheConfig, Config, ForgeConfig, ForgeKind,
-    LfsConfig, LogFormat, NodeConfig, NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig,
-    OciCacheConfig, ServerConfig, StorageConfig, SyncConfig,
+    ArtefactConfig, BackupConfig, CacheConfig, CacheSharingConfig, CacheSharingMode,
+    CargoCacheConfig, Config, ForgeConfig, ForgeKind, LfsConfig, LogFormat, NodeConfig,
+    NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig, OciCacheConfig, ServerConfig,
+    StorageConfig, SyncConfig,
 };
 pub use domain::{
     ArtefactHydrationMode, CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId,

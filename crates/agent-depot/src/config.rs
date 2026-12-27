@@ -236,6 +236,132 @@ pub struct CacheConfig {
     pub npm: NpmCacheConfig,
     /// OCI Distribution Spec v2 pull-through cache configuration.
     pub oci: OciCacheConfig,
+    /// Cross-node shared build cache settings.
+    pub sharing: CacheSharingConfig,
+}
+
+/// Cross-node cache sharing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheSharingMode {
+    /// Serve and store only on the local node disk cache (L1).
+    #[default]
+    LocalOnly,
+    /// Check L1 locally, then pull through from configured peer endpoints (and optional hub).
+    PeerPull,
+    /// Check L1 locally, then read/write through the shared L2 object store.
+    ObjectStoreL2,
+    /// Check L1 locally, then peer pull-through, then L2 object store.
+    Hybrid,
+}
+
+impl CacheSharingMode {
+    /// Return the canonical snake_case string label for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::PeerPull => "peer_pull",
+            Self::ObjectStoreL2 => "object_store_l2",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    /// Whether this mode allows reading from peer endpoints on L1 miss.
+    pub fn uses_peers(self) -> bool {
+        matches!(self, Self::PeerPull | Self::Hybrid)
+    }
+
+    /// Whether this mode uses the L2 object store.
+    pub fn uses_object_store(self) -> bool {
+        matches!(self, Self::ObjectStoreL2 | Self::Hybrid)
+    }
+}
+
+impl std::fmt::Display for CacheSharingMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CacheSharingMode {
+    type Err = DepotError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local_only" | "local-only" | "local" => Ok(Self::LocalOnly),
+            "peer_pull" | "peer-pull" | "peer" => Ok(Self::PeerPull),
+            "object_store_l2" | "object-store-l2" | "object_store" | "l2" => {
+                Ok(Self::ObjectStoreL2)
+            }
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(DepotError::Config(format!(
+                "invalid cache sharing mode '{other}'; expected local_only, peer_pull, object_store_l2, or hybrid"
+            ))),
+        }
+    }
+}
+
+/// Configuration for cross-node build cache sharing and trust-domain isolation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheSharingConfig {
+    /// Active cross-node cache sharing mode.
+    pub mode: CacheSharingMode,
+    /// Trust domain isolating build cache entries (validated `[a-z0-9][a-z0-9._-]{0,63}`).
+    pub trust_domain: String,
+    /// Other `agent-depot` node base URLs to pull from on L1 miss.
+    pub peer_endpoints: Vec<String>,
+    /// Optional hub `agent-depot` endpoint consulted after peers.
+    pub hub_endpoint: Option<String>,
+    /// Key prefix used inside the shared L2 object store.
+    pub object_store_prefix: String,
+    /// Populate L1 locally on L2 peer or object store hits.
+    pub read_through: bool,
+    /// Write through to the L2 object store on PUT when L2 mode is active.
+    pub write_through: bool,
+    /// HTTP timeout in milliseconds for peer pull-through requests.
+    pub peer_timeout_ms: u64,
+    /// Allow unauthenticated PUT writes to the shared build cache (false = read-only workers).
+    pub build_cache_allow_writes: bool,
+    /// Bearer tokens authorised to PUT to the shared build cache (e.g. cache warmers).
+    pub build_cache_write_tokens: Vec<String>,
+}
+
+impl std::fmt::Debug for CacheSharingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheSharingConfig")
+            .field("mode", &self.mode)
+            .field("trust_domain", &self.trust_domain)
+            .field("peer_endpoints", &self.peer_endpoints)
+            .field("hub_endpoint", &self.hub_endpoint)
+            .field("object_store_prefix", &self.object_store_prefix)
+            .field("read_through", &self.read_through)
+            .field("write_through", &self.write_through)
+            .field("peer_timeout_ms", &self.peer_timeout_ms)
+            .field("build_cache_allow_writes", &self.build_cache_allow_writes)
+            .field(
+                "build_cache_write_tokens",
+                &format!("<{} redacted>", self.build_cache_write_tokens.len()),
+            )
+            .finish()
+    }
+}
+
+impl Default for CacheSharingConfig {
+    fn default() -> Self {
+        Self {
+            mode: CacheSharingMode::LocalOnly,
+            trust_domain: "default".to_string(),
+            peer_endpoints: Vec::new(),
+            hub_endpoint: None,
+            object_store_prefix: "cache".to_string(),
+            read_through: true,
+            write_through: true,
+            peer_timeout_ms: 2500,
+            build_cache_allow_writes: false,
+            build_cache_write_tokens: Vec::new(),
+        }
+    }
 }
 
 /// Cargo sparse registry cache configuration.
@@ -610,6 +736,40 @@ impl Config {
                 })?)
             };
         }
+        if let Some(mode) = get_var("AGENT_DEPOT_CACHE_SHARING_MODE")
+            && !mode.trim().is_empty()
+        {
+            self.cache.sharing.mode = mode.parse()?;
+        }
+        if let Some(domain) = get_var("AGENT_DEPOT_CACHE_TRUST_DOMAIN")
+            && !domain.trim().is_empty()
+        {
+            self.cache.sharing.trust_domain = domain.trim().to_string();
+        }
+        if let Some(peers) = get_var("AGENT_DEPOT_CACHE_PEER_ENDPOINTS") {
+            self.cache.sharing.peer_endpoints = peers
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches('/').to_string())
+                .collect();
+        }
+        if let Some(allow_writes) = get_var("AGENT_DEPOT_CACHE_BUILD_ALLOW_WRITES") {
+            self.cache.sharing.build_cache_allow_writes =
+                allow_writes.parse::<bool>().map_err(|e| {
+                    DepotError::Config(format!(
+                        "invalid AGENT_DEPOT_CACHE_BUILD_ALLOW_WRITES '{allow_writes}': {e}"
+                    ))
+                })?;
+        }
+        if let Some(tokens) = get_var("AGENT_DEPOT_BUILD_CACHE_WRITE_TOKENS") {
+            self.cache.sharing.build_cache_write_tokens = tokens
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
         if let Some(endpoint) = get_var("AGENT_DEPOT_S3_ENDPOINT_URL") {
             self.object_store.endpoint_url = if endpoint.trim().is_empty() {
                 None
@@ -765,6 +925,8 @@ impl Config {
                 "artefacts.max_object_bytes must be >= 1".to_string(),
             ));
         }
+        crate::cache::sharing::validate_trust_domain(&self.cache.sharing.trust_domain)
+            .map_err(|e| DepotError::Config(format!("invalid cache.sharing.trust_domain: {e}")))?;
         for forge in &self.forges {
             if forge.name.trim().is_empty() {
                 return Err(DepotError::Config(
