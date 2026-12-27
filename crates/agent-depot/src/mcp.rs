@@ -13,6 +13,7 @@ use crate::artefacts::{CreateSnapshotRequest, ResolveArtefactMountRequest};
 use crate::catalogue_classes::canonical_file_classes;
 use crate::client::{DepotClient, MirrorSyncParams};
 use crate::error::{DepotError, Result};
+use crate::external_mounts::{EXTERNAL_MOUNTS_SCHEMA_VERSION, ExternalMountSpec};
 use crate::project_access::{
     PROJECT_ACCESS_SCHEMA_VERSION, ProjectAccessCaller, ProjectAccessOperation,
     ProjectAccessPolicy, evaluate_project_access,
@@ -51,6 +52,11 @@ pub const TOOL_STORAGE_CONTRACT_GET: &str = "storage_contract_get";
 pub const TOOL_STORAGE_FILE_CLASSES_LIST: &str = "storage_file_classes_list";
 pub const TOOL_SCRATCH_CONTRACT_RESOLVE: &str = "scratch_contract_resolve";
 pub const TOOL_PROJECT_BUCKET_ACCESS_CHECK: &str = "project_bucket_access_check";
+pub const TOOL_EXTERNAL_MOUNTS_LIST: &str = "external_mounts_list";
+pub const TOOL_EXTERNAL_MOUNT_REGISTER: &str = "external_mount_register";
+pub const TOOL_EXTERNAL_MOUNT_PLAN: &str = "external_mount_plan";
+pub const TOOL_EXTERNAL_MOUNT_LS: &str = "external_mount_ls";
+pub const TOOL_EXTERNAL_MOUNT_STAT: &str = "external_mount_stat";
 
 /// ACL scope granted for read-only artefact operations.
 pub const SCOPE_ARTEFACTS_READ: &str = "artefacts:read";
@@ -82,6 +88,11 @@ pub const ALL_MCP_TOOLS: &[&str] = &[
     TOOL_STORAGE_FILE_CLASSES_LIST,
     TOOL_SCRATCH_CONTRACT_RESOLVE,
     TOOL_PROJECT_BUCKET_ACCESS_CHECK,
+    TOOL_EXTERNAL_MOUNTS_LIST,
+    TOOL_EXTERNAL_MOUNT_REGISTER,
+    TOOL_EXTERNAL_MOUNT_PLAN,
+    TOOL_EXTERNAL_MOUNT_LS,
+    TOOL_EXTERNAL_MOUNT_STAT,
 ];
 
 /// Destructive MCP tools that require explicit `write` or `admin` role.
@@ -264,6 +275,10 @@ impl McpPrincipal {
                             | TOOL_STORAGE_FILE_CLASSES_LIST
                             | TOOL_SCRATCH_CONTRACT_RESOLVE
                             | TOOL_PROJECT_BUCKET_ACCESS_CHECK
+                            | TOOL_EXTERNAL_MOUNTS_LIST
+                            | TOOL_EXTERNAL_MOUNT_PLAN
+                            | TOOL_EXTERNAL_MOUNT_LS
+                            | TOOL_EXTERNAL_MOUNT_STAT
                     ))
         });
         if !tool_allowed {
@@ -279,6 +294,7 @@ impl McpPrincipal {
                 | TOOL_GENERATE_BUNDLE
                 | TOOL_ARTEFACT_SNAPSHOT_CREATE
                 | TOOL_ARTEFACT_SNAPSHOT_RESTORE
+                | TOOL_EXTERNAL_MOUNT_REGISTER
         ) {
             return self.role.can_write();
         }
@@ -776,6 +792,85 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
+        json!({
+            "name": TOOL_EXTERNAL_MOUNTS_LIST,
+            "description": "List registered external partition and drive mounts (external-mounts-v1).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_EXTERNAL_MOUNT_REGISTER,
+            "description": "Register or update an external partition or drive mount specification (requires write/admin role).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["mount_id", "display_name", "driver", "node", "source_path", "container_mount_path", "access_mode"],
+                "properties": {
+                    "mount_id": { "type": "string" },
+                    "display_name": { "type": "string" },
+                    "driver": { "type": "string", "enum": ["filedeck_embedded", "host_bind", "sshfs_sftp", "network_source"] },
+                    "node": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "container_mount_path": { "type": "string" },
+                    "access_mode": { "type": "string", "enum": ["read_only", "read_write"] },
+                    "filedeck_url": { "type": "string" },
+                    "owner_project_id": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["project_owned", "shared_org", "global_root"] },
+                    "require_approval": { "type": "boolean" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_EXTERNAL_MOUNT_PLAN,
+            "description": "Resolve a container mount plan and evaluate project-access-v1 for an external mount.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["mount_id"],
+                "properties": {
+                    "mount_id": { "type": "string" },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["read", "edit", "delete_resource", "admin"]
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_EXTERNAL_MOUNT_LS,
+            "description": "List directory entries inside a registered external mount with strict path confinement.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["mount_id"],
+                "properties": {
+                    "mount_id": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": TOOL_EXTERNAL_MOUNT_STAT,
+            "description": "Stat a path inside a registered external mount with strict path confinement.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["mount_id"],
+                "properties": {
+                    "mount_id": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
     ]
 }
 
@@ -1243,6 +1338,53 @@ async fn execute_tool(
                 "resource": resource,
                 "decision": decision,
             }))
+        }
+        TOOL_EXTERNAL_MOUNTS_LIST => {
+            let mounts = client.list_external_mounts().await?;
+            Ok(json!({
+                "schema_version": EXTERNAL_MOUNTS_SCHEMA_VERSION,
+                "mounts": mounts,
+            }))
+        }
+        TOOL_EXTERNAL_MOUNT_REGISTER => {
+            let spec: ExternalMountSpec = serde_json::from_value(args)
+                .map_err(|err| DepotError::Mcp(format!("invalid external mount spec: {err}")))?;
+            let registered = client.register_external_mount(spec).await?;
+            Ok(serde_json::to_value(registered)?)
+        }
+        TOOL_EXTERNAL_MOUNT_PLAN => {
+            let mount_id = req_str(&args, "mount_id")?;
+            let operation = match opt_str(&args, "operation") {
+                None => None,
+                Some("read") => Some(ProjectAccessOperation::Read),
+                Some("edit") => Some(ProjectAccessOperation::Edit),
+                Some("delete_resource") => Some(ProjectAccessOperation::DeleteResource),
+                Some("admin") => Some(ProjectAccessOperation::Admin),
+                Some(other) => {
+                    return Err(DepotError::Mcp(format!(
+                        "invalid operation '{other}': expected read, edit, delete_resource, or admin"
+                    )));
+                }
+            };
+            let caller = ProjectAccessCaller {
+                principal_id: principal.name.clone(),
+                project_id: principal.project_id.clone(),
+                verified: principal.project_id.is_some(),
+            };
+            let plan = client
+                .plan_external_mount(&mount_id, &caller, operation)
+                .await?;
+            Ok(serde_json::to_value(plan)?)
+        }
+        TOOL_EXTERNAL_MOUNT_LS => {
+            let mount_id = req_str(&args, "mount_id")?;
+            let subpath = opt_str(&args, "path").unwrap_or("");
+            client.list_external_mount_dir(&mount_id, subpath).await
+        }
+        TOOL_EXTERNAL_MOUNT_STAT => {
+            let mount_id = req_str(&args, "mount_id")?;
+            let subpath = opt_str(&args, "path").unwrap_or("");
+            client.stat_external_mount_path(&mount_id, subpath).await
         }
         other => Err(DepotError::Mcp(format!("unknown MCP tool '{other}'"))),
     }

@@ -6,9 +6,9 @@ use std::time::Instant;
 use tokio::sync::Notify;
 
 use agent_depot::{
-    ArtefactManager, BackupManager, BundleManager, CargoSparseCache, Config, IconStore, LfsStore,
-    MirrorManager, NodeStatus, NpmCache, ObjectStore, OciCache, ProjectionConfig, SharedBuildCache,
-    VERSION, WorktreeManager, build_object_store,
+    ArtefactManager, BackupManager, BundleManager, CargoSparseCache, Config, ExternalMountRegistry,
+    FileDeckClient, IconStore, LfsStore, MirrorManager, NodeStatus, NpmCache, ObjectStore,
+    OciCache, ProjectionConfig, SharedBuildCache, VERSION, WorktreeManager, build_object_store,
 };
 
 use crate::metrics::Metrics;
@@ -43,6 +43,8 @@ struct AppStateInner {
     bundles: BundleManager,
     lfs: LfsStore,
     artefacts: ArtefactManager,
+    external_mounts: ExternalMountRegistry,
+    filedeck_client: Option<FileDeckClient>,
 }
 
 impl AppState {
@@ -123,6 +125,10 @@ impl AppState {
             Some(object_store.clone()),
             config.cache.max_bytes,
         );
+        let mounts_path = config.storage.data_dir.join("external-mounts.json");
+        let external_mounts = ExternalMountRegistry::with_persistence(&mounts_path)
+            .unwrap_or_else(|_| ExternalMountRegistry::new());
+        let filedeck_client = FileDeckClient::from_env();
 
         Ok(Self {
             inner: Arc::new(AppStateInner {
@@ -147,6 +153,8 @@ impl AppState {
                 bundles,
                 lfs,
                 artefacts,
+                external_mounts,
+                filedeck_client,
             }),
         })
     }
@@ -250,6 +258,16 @@ impl AppState {
     /// Borrow the bucket-backed stateful [`ArtefactManager`].
     pub fn artefacts(&self) -> &ArtefactManager {
         &self.inner.artefacts
+    }
+
+    /// Borrow the registered external partition and drive [`ExternalMountRegistry`].
+    pub fn external_mounts(&self) -> &ExternalMountRegistry {
+        &self.inner.external_mounts
+    }
+
+    /// Borrow the optional embedded [`FileDeckClient`].
+    pub fn filedeck_client(&self) -> Option<&FileDeckClient> {
+        self.inner.filedeck_client.as_ref()
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.

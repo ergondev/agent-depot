@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-depot/schemas/external-mounts-v1.schema.json",
+  "title": "ExternalMountsV1",
+  "description": "External partitions and drives mount specification and container mount plan for agent-depot.",
+  "type": "object",
+  "required": [
+    "mount_id",
+    "display_name",
+    "driver",
+    "node",
+    "source_path",
+    "container_mount_path",
+    "access_mode"
+  ],
+  "properties": {
+    "mount_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "driver": {
+      "type": "string",
+      "enum": ["filedeck_embedded", "host_bind", "sshfs_sftp", "network_source"]
+    },
+    "node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_path": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "container_mount_path": {
+      "type": "string",
+      "pattern": "^/external/[a-z0-9][a-z0-9._-]*(/.*)?$"
+    },
+    "access_mode": {
+      "type": "string",
+      "enum": ["read_only", "read_write"]
+    },
+    "filedeck_url": {
+      "type": ["string", "null"],
+      "pattern": "^https?://"
+    },
+    "owner_project_id": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["project_owned", "shared_org", "global_root"]
+    },
+    "require_approval": {
+      "type": "boolean"
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": false
+}

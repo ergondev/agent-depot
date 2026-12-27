@@ -46,6 +46,7 @@ pub const FIXED_MOUNTS: &[&str] = &[
     "/scratch",
     "/cache",
     "/artefacts",
+    "/external",
     "/run/ergon/cache",
 ];
 
@@ -87,6 +88,11 @@ pub const RESERVED_ENV: &[&str] = &[
     "ERGON_SCRATCH_RECLAIM_THRESHOLD_PCT",
     "ERGON_SCRATCH_SOFT_QUOTA_PCT",
     "ERGON_SCRATCH_TTL_SECONDS",
+    "FILEDECK_URL",
+    "FILEDECK_TOKEN",
+    "FILEDECK_TOKEN_FILE",
+    "AGENT_DEPOT_EXTERNAL_MOUNTS",
+    "AGENT_DEPOT_FILEDECK_URL",
 ];
 
 /// Canonical `storage-catalogue-v1` document matching `schemas/storage-catalogue-v1.schema.json`.
@@ -872,11 +878,12 @@ mod tests {
         let cfg = Config::default();
         let cat = canonical_storage_catalogue(&cfg);
         assert_eq!(cat.schema_version, STORAGE_CATALOGUE_SCHEMA_VERSION);
-        assert_eq!(cat.fixed_mounts.len(), 5);
+        assert_eq!(cat.fixed_mounts.len(), 6);
         assert!(cat.fixed_mounts.contains(&"/workspace".to_string()));
         assert!(cat.fixed_mounts.contains(&"/scratch".to_string()));
         assert!(cat.fixed_mounts.contains(&"/cache".to_string()));
         assert!(cat.fixed_mounts.contains(&"/artefacts".to_string()));
+        assert!(cat.fixed_mounts.contains(&"/external".to_string()));
         assert!(cat.fixed_mounts.contains(&"/run/ergon/cache".to_string()));
         assert!(cat.tiers.tier_a.read_only);
         assert_eq!(cat.tiers.tier_b.mount_path, "/workspace");

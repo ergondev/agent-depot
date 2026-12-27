@@ -12,6 +12,7 @@ pub mod client;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod external_mounts;
 pub mod forge;
 pub mod icons;
 pub mod lfs;
@@ -66,6 +67,13 @@ pub use domain::{
     SyncMode,
 };
 pub use error::{DepotError, Result};
+pub use external_mounts::{
+    EXTERNAL_MOUNT_ROOT, EXTERNAL_MOUNTS_SCHEMA_VERSION, EXTERNAL_PROTECTED_MOUNTS,
+    ExternalMountAccessMode, ExternalMountDriver, ExternalMountPlan, ExternalMountRegistry,
+    ExternalMountSpec, FileDeckClient, MAX_MOUNT_ID_LEN, host_bind_list_dir, host_bind_stat_path,
+    resolve_confined_subpath, validate_absolute_no_traversal, validate_external_mount_spec,
+    validate_mount_id,
+};
 pub use forge::{
     Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, GitHubAppConfig, GitHubForge,
     GitLabConfig, GitLabForge, InstallationToken, inject_url_credentials, redact_url_credentials,
@@ -85,13 +93,14 @@ pub use mcp::{
     McpDispatchOutcome, McpPrincipal, McpRole, McpTokenPolicy, McpUnauthenticatedPolicy,
     SCOPE_ARTEFACTS_READ, SCOPE_ARTEFACTS_WRITE, SCOPE_CONTRACTS_READ, TOOL_ARTEFACT_LIST,
     TOOL_ARTEFACT_MOUNT_RESOLVE, TOOL_ARTEFACT_SNAPSHOT_CREATE, TOOL_ARTEFACT_SNAPSHOT_RESTORE,
-    TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE,
-    TOOL_GENERATE_BUNDLE, TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS,
-    TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES, TOOL_PROJECT_BUCKET_ACCESS_CHECK,
-    TOOL_SCRATCH_CONTRACT_RESOLVE, TOOL_STORAGE_CONTRACT_GET, TOOL_STORAGE_FILE_CLASSES_LIST,
-    TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP, authenticate_mcp_request,
-    dispatch_mcp_request, is_destructive_tool, negotiate_protocol_version, rpc_code,
-    tool_definitions,
+    TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_EXTERNAL_MOUNT_LS,
+    TOOL_EXTERNAL_MOUNT_PLAN, TOOL_EXTERNAL_MOUNT_REGISTER, TOOL_EXTERNAL_MOUNT_STAT,
+    TOOL_EXTERNAL_MOUNTS_LIST, TOOL_FINISH_WORKTREE, TOOL_GENERATE_BUNDLE,
+    TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS, TOOL_LIST_MIRRORS,
+    TOOL_LIST_WORKTREES, TOOL_PROJECT_BUCKET_ACCESS_CHECK, TOOL_SCRATCH_CONTRACT_RESOLVE,
+    TOOL_STORAGE_CONTRACT_GET, TOOL_STORAGE_FILE_CLASSES_LIST, TOOL_SWEEP_WORKTREES,
+    TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP, authenticate_mcp_request, dispatch_mcp_request,
+    is_destructive_tool, negotiate_protocol_version, rpc_code, tool_definitions,
 };
 pub use mirrors::{MirrorLayout, MirrorManager};
 pub use project_access::{
