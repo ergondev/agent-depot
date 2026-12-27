@@ -32,6 +32,14 @@ fn compatibility_manifest_is_valid_and_references_parse() {
         manifest.get("version").and_then(Value::as_str),
         Some(env!("CARGO_PKG_VERSION"))
     );
+    let next_version = manifest
+        .get("nextVersion")
+        .and_then(Value::as_str)
+        .expect("nextVersion must be present");
+    assert!(
+        !next_version.trim().is_empty(),
+        "nextVersion must not be empty"
+    );
 
     let contracts = manifest
         .get("contracts")
@@ -43,6 +51,15 @@ fn compatibility_manifest_is_valid_and_references_parse() {
         let obj = contract
             .as_object()
             .unwrap_or_else(|| panic!("contract {name} must be an object"));
+
+        let schema_version = obj
+            .get("schemaVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("contract {name} missing schemaVersion"));
+        assert!(
+            !schema_version.trim().is_empty(),
+            "contract {name} schemaVersion is empty"
+        );
 
         let version = obj
             .get("version")
@@ -85,6 +102,42 @@ fn compatibility_manifest_is_valid_and_references_parse() {
             !spec_raw.trim().is_empty(),
             "contract {name} specPath is empty: {}",
             spec_path.display()
+        );
+    }
+
+    let peers = manifest
+        .get("peers")
+        .and_then(Value::as_object)
+        .expect("peers must be a JSON object");
+    assert!(!peers.is_empty(), "peers must not be empty");
+
+    for (peer_name, peer) in peers {
+        let obj = peer
+            .as_object()
+            .unwrap_or_else(|| panic!("peer {peer_name} must be an object"));
+        let repo = obj
+            .get("repository")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("peer {peer_name} missing repository"));
+        assert!(
+            repo.contains('/'),
+            "peer {peer_name} repository must be owner/repo: {repo}"
+        );
+        let version_range = obj
+            .get("versionRange")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("peer {peer_name} missing versionRange"));
+        assert!(
+            !version_range.trim().is_empty(),
+            "peer {peer_name} versionRange is empty"
+        );
+        let peer_contracts = obj
+            .get("contracts")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("peer {peer_name} missing contracts array"));
+        assert!(
+            !peer_contracts.is_empty(),
+            "peer {peer_name} contracts array must not be empty"
         );
     }
 }

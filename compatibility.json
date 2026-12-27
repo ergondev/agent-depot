@@ -5,46 +5,55 @@
   "nextVersion": "0.2.0",
   "contracts": {
     "storage-catalogue-v1": {
+      "schemaVersion": "agent-depot.storage-catalogue.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/storage-catalogue-v1.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
     "ephemeral-scratch-v1": {
+      "schemaVersion": "agent-depot.ephemeral-scratch.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/ephemeral-scratch-v1.schema.json",
       "specPath": "docs/ephemeral-scratch-contract.md"
     },
     "artefact-store-v1": {
+      "schemaVersion": "agent-depot.artefact-snapshot.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/artefact-snapshot.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
     "project-access-v1": {
+      "schemaVersion": "agent-depot.project-access.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/project-access-v1.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
     "shared-cache-v1": {
+      "schemaVersion": "agent-depot.shared-cache.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/cache-stats.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
     "compatibility-v1": {
+      "schemaVersion": "agent-foundry.compatibility.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/compatibility-v1.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
     "storage-inventory-v1": {
+      "schemaVersion": "agent-depot.storage-inventory.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/storage-inventory-v1.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
     "transfer-manifest-v1": {
+      "schemaVersion": "agent-depot.transfer-manifest.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/transfer-manifest-v1.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
     "external-mounts-v1": {
+      "schemaVersion": "agent-depot.external-mounts.v1",
       "version": "1.0.0",
       "schemaPath": "schemas/external-mounts-v1.schema.json",
       "specPath": "docs/storage-catalogue.md"
@@ -52,18 +61,22 @@
   },
   "peers": {
     "agent-foundry": {
+      "repository": "ergondev/agent-foundry",
       "versionRange": ">=0.1.0, <1.0.0",
       "contracts": ["compatibility-v1"]
     },
     "agent-toolset": {
+      "repository": "ergondev/agent-toolset",
       "versionRange": ">=0.1.0, <1.0.0",
       "contracts": ["catalogue-v1", "compatibility-v1"]
     },
     "agent-resource": {
+      "repository": "ergondev/agent-resource",
       "versionRange": ">=0.1.0, <1.0.0",
       "contracts": ["storage-mount-v1", "project-access-v1", "compatibility-v1"]
     },
     "ergon": {
+      "repository": "ergondev/ergon",
       "versionRange": ">=0.1.0, <1.0.0",
       "contracts": ["storage-catalogue-v1", "ephemeral-scratch-v1", "project-access-v1", "compatibility-v1"]
     }

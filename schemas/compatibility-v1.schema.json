@@ -1,69 +1,110 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/ergondev/agent-depot/schemas/compatibility-v1.schema.json",
-  "title": "CompatibilityManifestV1",
-  "description": "Cross-repository contract compatibility manifest matching agent-foundry.compatibility.v1.",
-  "type": "object",
-  "required": ["schemaVersion", "repository", "version", "contracts", "peers"],
-  "properties": {
-    "schemaVersion": {
-      "const": "agent-foundry.compatibility.v1"
-    },
-    "repository": {
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/compatibility-v1.schema.json",
+  "title": "Agent Foundry Peer Compatibility Manifest (v1)",
+  "description": "Canonical v1 compatibility manifest declaring repository version, contract versions, and compatible SemVer ranges for sibling ecosystem repositories.",
+  "$ref": "#/$defs/CompatibilityManifestV1",
+  "$defs": {
+    "NonEmptyString": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "\\S"
     },
-    "version": {
+    "SemVer": {
       "type": "string",
-      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
     },
-    "nextVersion": {
-      "type": "string",
-      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
-    },
-    "contracts": {
+    "ContractEntryV1": {
       "type": "object",
-      "minProperties": 1,
-      "additionalProperties": {
-        "type": "object",
-        "required": ["version", "schemaPath", "specPath"],
-        "properties": {
-          "version": {
-            "type": "string",
-            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
-          },
-          "schemaPath": {
-            "type": "string",
-            "minLength": 1
-          },
-          "specPath": {
-            "type": "string",
-            "minLength": 1
-          }
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "version",
+        "schemaPath",
+        "specPath"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/NonEmptyString"
         },
-        "additionalProperties": false
+        "version": {
+          "$ref": "#/$defs/SemVer"
+        },
+        "schemaPath": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "specPath": {
+          "anyOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        }
       }
     },
-    "peers": {
+    "PeerEntryV1": {
       "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "required": ["versionRange", "contracts"],
-        "properties": {
-          "versionRange": {
-            "type": "string",
-            "minLength": 1
-          },
-          "contracts": {
-            "type": "array",
-            "items": { "type": "string", "minLength": 1 },
-            "minItems": 1,
-            "uniqueItems": true
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "versionRange",
+        "contracts"
+      ],
+      "properties": {
+        "repository": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "versionRange": {
+          "$ref": "#/$defs/NonEmptyString",
+          "description": "Cargo/SemVer comparator range such as '>=0.1.0, <1.0.0'."
+        },
+        "contracts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NonEmptyString"
+          }
+        }
+      }
+    },
+    "CompatibilityManifestV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "repository",
+        "version",
+        "nextVersion",
+        "contracts",
+        "peers"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "agent-foundry.compatibility.v1"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+/(?!\\.$)(?!.*\\.\\.)[A-Za-z0-9._-]+$"
+        },
+        "version": {
+          "$ref": "#/$defs/SemVer"
+        },
+        "nextVersion": {
+          "$ref": "#/$defs/SemVer"
+        },
+        "contracts": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/ContractEntryV1"
           }
         },
-        "additionalProperties": false
+        "peers": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/PeerEntryV1"
+          }
+        }
       }
     }
-  },
-  "additionalProperties": false
+  }
 }
