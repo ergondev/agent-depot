@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/artefact-mount-plan.schema.json",
+  "title": "ArtefactMountPlan",
+  "type": "object",
+  "required": [
+    "namespace",
+    "mount_path",
+    "read_only",
+    "bucket_prefix",
+    "env",
+    "hydration_mode"
+  ],
+  "properties": {
+    "namespace": { "type": "string", "minLength": 1 },
+    "mount_path": { "type": "string", "minLength": 1 },
+    "read_only": { "type": "boolean" },
+    "snapshot_id": { "type": ["string", "null"] },
+    "bucket_prefix": { "type": "string", "minLength": 1 },
+    "env": {
+      "type": "object",
+      "required": [
+        "AGENT_DEPOT_ARTEFACTS_DIR",
+        "AGENT_DEPOT_ARTEFACTS_NAMESPACE",
+        "AGENT_DEPOT_ARTEFACTS_MOUNT_PATH"
+      ],
+      "additionalProperties": { "type": "string" }
+    },
+    "hydration_mode": {
+      "type": "string",
+      "enum": ["mounted_parent", "snapshot_restore"]
+    }
+  },
+  "additionalProperties": false
+}

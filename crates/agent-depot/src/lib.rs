@@ -3,6 +3,7 @@
 //! Provides configuration loading, core domain types, forge and cache traits,
 //! and typed gRPC and HTTP clients for interacting with `agent-depot` nodes.
 
+pub mod artefacts;
 pub mod backup;
 pub mod bundles;
 pub mod cache;
@@ -19,6 +20,12 @@ pub mod s3;
 pub mod traits;
 pub mod worktrees;
 
+pub use artefacts::{
+    ARTEFACT_SNAPSHOT_SCHEMA_VERSION, ArtefactManager, ArtefactMountPlan, ArtefactObjectMeta,
+    ArtefactSnapshotManifest, CreateSnapshotRequest, ResolveArtefactMountRequest,
+    RestoreSnapshotReport, SnapshotEntry, validate_namespace, validate_relative_path,
+    validate_segment,
+};
 pub use backup::{BackupManager, BackupManifest};
 pub use bundles::{
     BUNDLE_HEURISTIC_CREATION_TOKEN, BUNDLE_MANIFEST_VERSION, BundleEntry, BundleKind,
@@ -37,11 +44,14 @@ pub use client::{
     MirrorSyncParams, MirrorSyncResult, ProbeResponse,
 };
 pub use config::{
-    BackupConfig, CacheConfig, CargoCacheConfig, Config, ForgeConfig, ForgeKind, LfsConfig,
-    LogFormat, NodeConfig, NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig, OciCacheConfig,
-    ServerConfig, StorageConfig, SyncConfig,
+    ArtefactConfig, BackupConfig, CacheConfig, CargoCacheConfig, Config, ForgeConfig, ForgeKind,
+    LfsConfig, LogFormat, NodeConfig, NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig,
+    OciCacheConfig, ServerConfig, StorageConfig, SyncConfig,
 };
-pub use domain::{CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
+pub use domain::{
+    ArtefactHydrationMode, CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId,
+    SyncMode,
+};
 pub use error::{DepotError, Result};
 pub use forge::{
     Forge, ForgeEvent, ForgeEventKind, ForgeRepoMetadata, GitHubAppConfig, GitHubForge,
@@ -60,10 +70,12 @@ pub use mcp::{
     ALL_MCP_TOOLS, DESTRUCTIVE_MCP_TOOLS, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
     MCP_PROTOCOL_VERSION_LATEST, MCP_PROTOCOL_VERSIONS, MCP_SESSION_ID_HEADER, McpConfig,
     McpDispatchOutcome, McpPrincipal, McpRole, McpTokenPolicy, McpUnauthenticatedPolicy,
-    TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE,
-    TOOL_GENERATE_BUNDLE, TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS,
-    TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES, TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR,
-    TOOL_TRIGGER_BACKUP, authenticate_mcp_request, dispatch_mcp_request, is_destructive_tool,
+    SCOPE_ARTEFACTS_READ, SCOPE_ARTEFACTS_WRITE, TOOL_ARTEFACT_LIST, TOOL_ARTEFACT_MOUNT_RESOLVE,
+    TOOL_ARTEFACT_SNAPSHOT_CREATE, TOOL_ARTEFACT_SNAPSHOT_RESTORE, TOOL_CACHE_EVICT,
+    TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE, TOOL_GENERATE_BUNDLE,
+    TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS, TOOL_LIST_MIRRORS,
+    TOOL_LIST_WORKTREES, TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP,
+    authenticate_mcp_request, dispatch_mcp_request, is_destructive_tool,
     negotiate_protocol_version, rpc_code, tool_definitions,
 };
 pub use mirrors::{MirrorLayout, MirrorManager};

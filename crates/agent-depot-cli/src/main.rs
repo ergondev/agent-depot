@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_depot::{
-    Config, CreateWorktreeParams, DepotClient, DepotGrpcClient, DepotHttpClient, LogFormat,
-    MirrorSyncParams, ObservabilityConfig, SyncMode, VERSION,
+    Config, CreateSnapshotRequest, CreateWorktreeParams, DepotClient, DepotGrpcClient,
+    DepotHttpClient, LogFormat, MirrorSyncParams, ObservabilityConfig, ResolveArtefactMountRequest,
+    SyncMode, VERSION,
 };
 use agent_depot_server::DepotServer;
 use clap::{Args, Parser, Subcommand};
@@ -128,6 +129,12 @@ enum Commands {
     Bundle {
         #[command(subcommand)]
         action: BundleCommands,
+    },
+
+    /// Manage bucket-backed stateful artefacts, snapshots, and mount plans.
+    Artefacts {
+        #[command(subcommand)]
+        action: ArtefactCommands,
     },
 }
 
@@ -370,6 +377,117 @@ enum BundleCommands {
 
         #[arg(long)]
         repo: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArtefactCommands {
+    /// List artefact objects in a namespace.
+    List {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        namespace: String,
+
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+
+    /// Upload a local file as a namespaced artefact object.
+    Put {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        namespace: String,
+
+        #[arg(long)]
+        key: String,
+
+        #[arg(long)]
+        file: PathBuf,
+
+        #[arg(long, default_value = "application/octet-stream")]
+        content_type: String,
+    },
+
+    /// Download a namespaced artefact object to a local file.
+    Get {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        namespace: String,
+
+        #[arg(long)]
+        key: String,
+
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Create a content-addressed directory snapshot manifest.
+    Snapshot {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        namespace: String,
+
+        #[arg(long)]
+        source_dir: PathBuf,
+
+        #[arg(long)]
+        snapshot_id: Option<String>,
+
+        #[arg(long)]
+        parent_snapshot_id: Option<String>,
+
+        #[arg(long)]
+        volume: Option<String>,
+
+        #[arg(long)]
+        git_repo: Option<String>,
+
+        #[arg(long)]
+        git_ref: Option<String>,
+
+        #[arg(long)]
+        git_bundle_uri: Option<String>,
+    },
+
+    /// Restore a snapshot manifest into a target directory.
+    Restore {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        namespace: String,
+
+        #[arg(long)]
+        snapshot_id: String,
+
+        #[arg(long)]
+        target_dir: PathBuf,
+    },
+
+    /// Resolve a mounted parent access plan for a namespace.
+    MountPlan {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        #[arg(long)]
+        namespace: String,
+
+        #[arg(long)]
+        mount_root: Option<PathBuf>,
+
+        #[arg(long)]
+        snapshot_id: Option<String>,
+
+        #[arg(long)]
+        read_only: bool,
     },
 }
 
@@ -786,6 +904,160 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                     let client = DepotHttpClient::new(&target.endpoint);
                     let ini = client.get_bundle_list_ini(&org, &repo).await?;
                     print!("{ini}");
+                }
+            }
+        },
+        Commands::Artefacts { action } => match action {
+            ArtefactCommands::List {
+                target,
+                namespace,
+                prefix,
+            } => {
+                let client = connect_client(&target).await?;
+                let objects = client.list_artefacts(&namespace, prefix.as_deref()).await?;
+                if target.json {
+                    print_json(&serde_json::json!({ "objects": objects }))?;
+                } else {
+                    for obj in objects {
+                        println!(
+                            "{}/{}  {} bytes  {}",
+                            obj.namespace, obj.key, obj.size_bytes, obj.sha256
+                        );
+                    }
+                }
+            }
+            ArtefactCommands::Put {
+                target,
+                namespace,
+                key,
+                file,
+                content_type,
+            } => {
+                let bytes = std::fs::read(&file)?;
+                let client = connect_client(&target).await?;
+                let meta = client
+                    .put_artefact(&namespace, &key, bytes, &content_type)
+                    .await?;
+                if target.json {
+                    print_json(&meta)?;
+                } else {
+                    println!(
+                        "{}/{}  {} bytes  {}",
+                        meta.namespace, meta.key, meta.size_bytes, meta.sha256
+                    );
+                }
+            }
+            ArtefactCommands::Get {
+                target,
+                namespace,
+                key,
+                out,
+            } => {
+                let client = connect_client(&target).await?;
+                let (bytes, meta) = client.get_artefact(&namespace, &key).await?;
+                if let Some(parent) = out.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out, &bytes)?;
+                if target.json {
+                    print_json(&meta)?;
+                } else {
+                    println!(
+                        "wrote {} ({} bytes, sha256={})",
+                        out.display(),
+                        meta.size_bytes,
+                        meta.sha256
+                    );
+                }
+            }
+            ArtefactCommands::Snapshot {
+                target,
+                namespace,
+                source_dir,
+                snapshot_id,
+                parent_snapshot_id,
+                volume,
+                git_repo,
+                git_ref,
+                git_bundle_uri,
+            } => {
+                let client = connect_client(&target).await?;
+                let manifest = client
+                    .create_artefact_snapshot(&CreateSnapshotRequest {
+                        namespace,
+                        source_dir,
+                        snapshot_id,
+                        parent_snapshot_id,
+                        volume,
+                        git_repo,
+                        git_ref,
+                        git_bundle_uri,
+                        labels: Default::default(),
+                    })
+                    .await?;
+                if target.json {
+                    print_json(&manifest)?;
+                } else {
+                    println!(
+                        "{}  namespace={}  files={}  bytes={}",
+                        manifest.snapshot_id,
+                        manifest.namespace,
+                        manifest.total_files,
+                        manifest.total_bytes
+                    );
+                }
+            }
+            ArtefactCommands::Restore {
+                target,
+                namespace,
+                snapshot_id,
+                target_dir,
+            } => {
+                let client = connect_client(&target).await?;
+                let report = client
+                    .restore_artefact_snapshot(&namespace, &snapshot_id, &target_dir)
+                    .await?;
+                if target.json {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "restored {}/{} -> {} ({} files, {} bytes)",
+                        report.namespace,
+                        report.snapshot_id,
+                        report.target_dir.display(),
+                        report.files_restored,
+                        report.bytes_restored
+                    );
+                }
+            }
+            ArtefactCommands::MountPlan {
+                target,
+                namespace,
+                mount_root,
+                snapshot_id,
+                read_only,
+            } => {
+                let client = connect_client(&target).await?;
+                let plan = client
+                    .resolve_artefact_mount(&ResolveArtefactMountRequest {
+                        namespace,
+                        mount_root,
+                        snapshot_id,
+                        read_only,
+                    })
+                    .await?;
+                if target.json {
+                    print_json(&plan)?;
+                } else {
+                    println!(
+                        "namespace={} mount_path={} mode={} read_only={}",
+                        plan.namespace,
+                        plan.mount_path.display(),
+                        plan.hydration_mode,
+                        plan.read_only
+                    );
                 }
             }
         },

@@ -27,6 +27,7 @@ pub struct Config {
     pub object_store: ObjectStoreConfig,
     pub backup: BackupConfig,
     pub lfs: LfsConfig,
+    pub artefacts: ArtefactConfig,
     pub mcp: McpConfig,
 }
 
@@ -401,6 +402,31 @@ impl Default for LfsConfig {
     }
 }
 
+/// Bucket-backed stateful artefacts, snapshot/restore, and mounted parent access configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtefactConfig {
+    /// Enable the stateful artefact endpoints and manager.
+    pub enabled: bool,
+    /// Object store key prefix for artefact objects, blobs, and snapshot manifests.
+    pub prefix: String,
+    /// Default host/container mount root for resolving mounted parent access paths.
+    pub default_mount_root: PathBuf,
+    /// Maximum allowed single artefact object size in bytes.
+    pub max_object_bytes: u64,
+}
+
+impl Default for ArtefactConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prefix: "artefacts".to_string(),
+            default_mount_root: PathBuf::from("/artefacts"),
+            max_object_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
 impl Config {
     /// Parse a configuration from a TOML string.
     pub fn from_toml_str(contents: &str) -> Result<Self> {
@@ -690,6 +716,32 @@ impl Config {
                 })?)
             };
         }
+        if let Some(enabled) = get_var("AGENT_DEPOT_ARTEFACTS_ENABLED") {
+            self.artefacts.enabled = enabled.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_ARTEFACTS_ENABLED '{enabled}': {e}"
+                ))
+            })?;
+        }
+        if let Some(prefix) = get_var("AGENT_DEPOT_ARTEFACTS_PREFIX")
+            && !prefix.trim().is_empty()
+        {
+            self.artefacts.prefix = prefix.trim().trim_matches('/').to_string();
+        }
+        if let Some(mount_root) = get_var("AGENT_DEPOT_ARTEFACTS_MOUNT_ROOT")
+            && !mount_root.trim().is_empty()
+        {
+            self.artefacts.default_mount_root = PathBuf::from(mount_root.trim());
+        }
+        if let Some(max_bytes) = get_var("AGENT_DEPOT_ARTEFACTS_MAX_OBJECT_BYTES")
+            && !max_bytes.trim().is_empty()
+        {
+            self.artefacts.max_object_bytes = max_bytes.parse::<u64>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_ARTEFACTS_MAX_OBJECT_BYTES '{max_bytes}': {e}"
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -706,6 +758,11 @@ impl Config {
         if self.sync.bundle_max_chain_length == 0 {
             return Err(DepotError::Config(
                 "sync.bundle_max_chain_length must be >= 1".to_string(),
+            ));
+        }
+        if self.artefacts.max_object_bytes == 0 {
+            return Err(DepotError::Config(
+                "artefacts.max_object_bytes must be >= 1".to_string(),
             ));
         }
         for forge in &self.forges {
