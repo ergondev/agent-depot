@@ -28,6 +28,10 @@ use crate::domain::{IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, Sy
 use crate::error::{DepotError, Result};
 use crate::icons::IconStore;
 use crate::mirrors::MirrorManager;
+use crate::scratch::{
+    EphemeralScratchContract, MountValidationResult, ResolveScratchRequest,
+    StorageCatalogueContract, canonical_storage_catalogue, resolve_scratch_contract,
+};
 use crate::traits::CacheBackend;
 use crate::worktrees::{
     CreateWorktreeParams, FinishWorktreeResult, SkippedWorktree, SweepReport, SweptWorktree,
@@ -177,6 +181,15 @@ pub trait DepotClient: Send + Sync {
         &self,
         req: &ResolveArtefactMountRequest,
     ) -> Result<ArtefactMountPlan>;
+
+    /// Return the canonical `storage-catalogue-v1` document.
+    async fn storage_contract(&self) -> Result<StorageCatalogueContract>;
+
+    /// Resolve and validate an ephemeral `/scratch` contract.
+    async fn resolve_scratch_contract(
+        &self,
+        req: &ResolveScratchRequest,
+    ) -> Result<EphemeralScratchContract>;
 }
 
 /// In-process Rust embedding client for `agent-depot` (zero network hop).
@@ -192,6 +205,8 @@ pub struct EmbeddedDepotClient {
     backups: BackupManager,
     bundles: Option<BundleManager>,
     artefacts: Option<ArtefactManager>,
+    storage_contract: Option<StorageCatalogueContract>,
+    scratch_config: crate::config::ScratchConfig,
     default_cache_max_bytes: Option<u64>,
 }
 
@@ -220,6 +235,8 @@ impl EmbeddedDepotClient {
             backups,
             bundles: None,
             artefacts: None,
+            storage_contract: None,
+            scratch_config: crate::config::ScratchConfig::default(),
             default_cache_max_bytes,
         }
     }
@@ -233,6 +250,18 @@ impl EmbeddedDepotClient {
     /// Attach an [`ArtefactManager`] so artefact/snapshot/mount methods run in-process.
     pub fn with_artefacts(mut self, artefacts: ArtefactManager) -> Self {
         self.artefacts = Some(artefacts);
+        self
+    }
+
+    /// Attach a [`StorageCatalogueContract`] and [`crate::config::ScratchConfig`]
+    /// so `storage_contract` and `resolve_scratch_contract` run in-process.
+    pub fn with_contracts(
+        mut self,
+        storage_contract: StorageCatalogueContract,
+        scratch_config: crate::config::ScratchConfig,
+    ) -> Self {
+        self.storage_contract = Some(storage_contract);
+        self.scratch_config = scratch_config;
         self
     }
 }
@@ -449,6 +478,20 @@ impl DepotClient for EmbeddedDepotClient {
             DepotError::Internal("ArtefactManager is not attached to EmbeddedDepotClient".into())
         })?;
         artefacts.resolve_mount(req.clone())
+    }
+
+    async fn storage_contract(&self) -> Result<StorageCatalogueContract> {
+        Ok(self
+            .storage_contract
+            .clone()
+            .unwrap_or_else(|| canonical_storage_catalogue(&crate::config::Config::default())))
+    }
+
+    async fn resolve_scratch_contract(
+        &self,
+        req: &ResolveScratchRequest,
+    ) -> Result<EphemeralScratchContract> {
+        resolve_scratch_contract(&self.scratch_config, req.clone())
     }
 }
 
@@ -1153,6 +1196,69 @@ impl DepotHttpClient {
         }
         Ok(resp.json().await?)
     }
+
+    /// Call `GET /v1/contracts/storage`.
+    pub async fn storage_contract(&self) -> Result<StorageCatalogueContract> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/contracts/storage", self.base_url))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `POST /v1/scratch/contract/resolve`.
+    pub async fn resolve_scratch_contract(
+        &self,
+        req: &ResolveScratchRequest,
+    ) -> Result<EphemeralScratchContract> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/scratch/contract/resolve", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Call `POST /v1/contracts/validate-mounts`.
+    pub async fn validate_mounts(&self, mounts: &[String]) -> Result<MountValidationResult> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            mounts: &'a [String],
+        }
+        let resp = self
+            .http
+            .post(format!("{}/v1/contracts/validate-mounts", self.base_url))
+            .json(&Body { mounts })
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DepotError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json().await?)
+    }
 }
 
 #[async_trait]
@@ -1290,6 +1396,17 @@ impl DepotClient for DepotHttpClient {
         req: &ResolveArtefactMountRequest,
     ) -> Result<ArtefactMountPlan> {
         self.resolve_artefact_mount(req).await
+    }
+
+    async fn storage_contract(&self) -> Result<StorageCatalogueContract> {
+        self.storage_contract().await
+    }
+
+    async fn resolve_scratch_contract(
+        &self,
+        req: &ResolveScratchRequest,
+    ) -> Result<EphemeralScratchContract> {
+        self.resolve_scratch_contract(req).await
     }
 }
 
@@ -1888,6 +2005,21 @@ impl DepotClient for DepotGrpcClient {
     ) -> Result<ArtefactMountPlan> {
         Err(DepotError::Internal(
             "artefact operations are currently supported via HTTP or embedded client".into(),
+        ))
+    }
+
+    async fn storage_contract(&self) -> Result<StorageCatalogueContract> {
+        Err(DepotError::Internal(
+            "contract operations are currently supported via HTTP or embedded client".into(),
+        ))
+    }
+
+    async fn resolve_scratch_contract(
+        &self,
+        _req: &ResolveScratchRequest,
+    ) -> Result<EphemeralScratchContract> {
+        Err(DepotError::Internal(
+            "contract operations are currently supported via HTTP or embedded client".into(),
         ))
     }
 }

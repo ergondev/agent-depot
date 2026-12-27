@@ -150,7 +150,11 @@ async fn mcp_post_http(State(state): State<AppState>, headers: HeaderMap, body: 
         state.config().cache.max_bytes,
     )
     .with_bundles(state.bundles().clone())
-    .with_artefacts(state.artefacts().clone());
+    .with_artefacts(state.artefacts().clone())
+    .with_contracts(
+        agent_depot::canonical_storage_catalogue(state.config()),
+        state.config().scratch.clone(),
+    );
 
     let outcome = dispatch_mcp_request(&embedded, &principal, agent_depot::VERSION, req).await;
     state.metrics().record_mcp_request(
