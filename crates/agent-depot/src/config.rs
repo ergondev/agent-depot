@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bundles::DEFAULT_MAX_CHAIN_LENGTH;
 use crate::cache::{
     DEFAULT_CARGO_DOWNLOAD_URL, DEFAULT_CARGO_INDEX_URL, DEFAULT_NPM_REGISTRY_URL,
     DEFAULT_OCI_REGISTRY_URL,
@@ -125,6 +126,14 @@ pub struct SyncConfig {
     pub reconcile_interval_seconds: u64,
     /// Maximum random jitter in seconds added to periodic reconciliation intervals.
     pub reconcile_jitter_seconds: u64,
+    /// Enable automatic Git `bundle-uri` chain generation after mirror syncs.
+    pub bundles_enabled: bool,
+    /// Maximum bundle chain length before compacting into a fresh base bundle.
+    pub bundle_max_chain_length: usize,
+    /// Enable Git partial-clone (`--filter=blob:none`) when hydrating mirrors from a hub.
+    pub partial_clone: bool,
+    /// Optional explicit base URL rendered into Git `bundle-uri` manifest INI responses.
+    pub bundle_uri_base_url: Option<String>,
 }
 
 impl Default for SyncConfig {
@@ -136,6 +145,10 @@ impl Default for SyncConfig {
             peers: Vec::new(),
             reconcile_interval_seconds: 300,
             reconcile_jitter_seconds: 30,
+            bundles_enabled: false,
+            bundle_max_chain_length: DEFAULT_MAX_CHAIN_LENGTH,
+            partial_clone: false,
+            bundle_uri_base_url: None,
         }
     }
 }
@@ -493,6 +506,40 @@ impl Config {
                 .map(ToOwned::to_owned)
                 .collect();
         }
+        if let Some(enabled) = get_var("AGENT_DEPOT_BUNDLES_ENABLED") {
+            self.sync.bundles_enabled = enabled.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_BUNDLES_ENABLED '{enabled}': {e}"
+                ))
+            })?;
+        }
+        if let Some(partial) = get_var("AGENT_DEPOT_PARTIAL_CLONE") {
+            self.sync.partial_clone = partial.parse::<bool>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_PARTIAL_CLONE '{partial}': {e}"
+                ))
+            })?;
+        }
+        if let Some(max_chain) = get_var("AGENT_DEPOT_BUNDLE_MAX_CHAIN") {
+            let parsed = max_chain.parse::<usize>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_BUNDLE_MAX_CHAIN '{max_chain}': {e}"
+                ))
+            })?;
+            if parsed == 0 {
+                return Err(DepotError::Config(
+                    "AGENT_DEPOT_BUNDLE_MAX_CHAIN must be >= 1".to_string(),
+                ));
+            }
+            self.sync.bundle_max_chain_length = parsed;
+        }
+        if let Some(base_url) = get_var("AGENT_DEPOT_BUNDLE_URI_BASE_URL") {
+            self.sync.bundle_uri_base_url = if base_url.trim().is_empty() {
+                None
+            } else {
+                Some(base_url.trim().trim_end_matches('/').to_string())
+            };
+        }
         if let Some(level) = get_var("AGENT_DEPOT_LOG_LEVEL") {
             self.observability.log_level = level;
         }
@@ -654,6 +701,11 @@ impl Config {
         if self.sync.mode == SyncMode::CentralNode && self.sync.hub_endpoint.is_none() {
             return Err(DepotError::Config(
                 "sync.hub_endpoint is required when sync.mode is central_node".to_string(),
+            ));
+        }
+        if self.sync.bundle_max_chain_length == 0 {
+            return Err(DepotError::Config(
+                "sync.bundle_max_chain_length must be >= 1".to_string(),
             ));
         }
         for forge in &self.forges {

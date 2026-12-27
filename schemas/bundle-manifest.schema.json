@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-depot.dev/schemas/bundle-manifest.schema.json",
+  "title": "BundleManifest",
+  "type": "object",
+  "required": [
+    "org",
+    "repo",
+    "version",
+    "heuristic",
+    "bundles"
+  ],
+  "properties": {
+    "org": { "type": "string", "minLength": 1 },
+    "repo": { "type": "string", "minLength": 1 },
+    "version": { "type": "integer", "minimum": 1 },
+    "heuristic": { "type": "string", "enum": ["creationToken"] },
+    "bundles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "creation_token",
+          "sha256",
+          "size_bytes",
+          "object_key",
+          "refs",
+          "created_at"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["base", "incremental"] },
+          "creation_token": { "type": "integer", "minimum": 1 },
+          "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "object_key": { "type": "string", "minLength": 1 },
+          "version_id": { "type": ["string", "null"] },
+          "refs": { "type": "object" },
+          "created_at": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

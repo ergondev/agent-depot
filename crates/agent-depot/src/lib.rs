@@ -4,6 +4,7 @@
 //! and typed gRPC and HTTP clients for interacting with `agent-depot` nodes.
 
 pub mod backup;
+pub mod bundles;
 pub mod cache;
 pub mod client;
 pub mod config;
@@ -19,6 +20,10 @@ pub mod traits;
 pub mod worktrees;
 
 pub use backup::{BackupManager, BackupManifest};
+pub use bundles::{
+    BUNDLE_HEURISTIC_CREATION_TOKEN, BUNDLE_MANIFEST_VERSION, BundleEntry, BundleKind,
+    BundleManager, BundleManifest, DEFAULT_MAX_CHAIN_LENGTH,
+};
 pub use cache::{
     BearerChallenge, CACHE_BACKEND_CARGO, CACHE_BACKEND_NPM, CACHE_BACKEND_OCI, CacheFetchResponse,
     CacheOutcome, CacheStats, CargoSparseCache, DEFAULT_CARGO_DOWNLOAD_URL,
@@ -56,10 +61,10 @@ pub use mcp::{
     MCP_PROTOCOL_VERSION_LATEST, MCP_PROTOCOL_VERSIONS, MCP_SESSION_ID_HEADER, McpConfig,
     McpDispatchOutcome, McpPrincipal, McpRole, McpTokenPolicy, McpUnauthenticatedPolicy,
     TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE,
-    TOOL_LIST_BACKUPS, TOOL_LIST_ICONS, TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES,
-    TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP, authenticate_mcp_request,
-    dispatch_mcp_request, is_destructive_tool, negotiate_protocol_version, rpc_code,
-    tool_definitions,
+    TOOL_GENERATE_BUNDLE, TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS,
+    TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES, TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR,
+    TOOL_TRIGGER_BACKUP, authenticate_mcp_request, dispatch_mcp_request, is_destructive_tool,
+    negotiate_protocol_version, rpc_code, tool_definitions,
 };
 pub use mirrors::{MirrorLayout, MirrorManager};
 pub use s3::{

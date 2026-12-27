@@ -1,8 +1,10 @@
-use agent_depot::{BackupManifest, CacheBackend, CacheStats, DepotError, RepoId};
+use agent_depot::{BackupManifest, BundleManifest, CacheBackend, CacheStats, DepotError, RepoId};
 use agent_depot_proto::v1::depot_service_server::{DepotService, DepotServiceServer};
 use agent_depot_proto::v1::{
-    BackupManifestMsg, CreateWorktreeRequest, CreateWorktreeResponse, EvictCacheRequest,
-    EvictCacheResponse, FinishWorktreeRequest, FinishWorktreeResponse, GetCacheStatsRequest,
+    BackupManifestMsg, BundleEntryMsg, BundleManifestMsg, CreateWorktreeRequest,
+    CreateWorktreeResponse, EvictCacheRequest, EvictCacheResponse, FinishWorktreeRequest,
+    FinishWorktreeResponse, GenerateBundleRequest, GenerateBundleResponse,
+    GetBundleManifestRequest, GetBundleManifestResponse, GetCacheStatsRequest,
     GetCacheStatsResponse, GetIconBlobRequest, GetIconBlobResponse, GetIconManifestRequest,
     GetIconManifestResponse, GetStatusRequest, GetStatusResponse, ListBackupsRequest,
     ListBackupsResponse, ListMirrorsRequest, ListMirrorsResponse, ListWorktreesRequest,
@@ -326,6 +328,114 @@ impl DepotService for DepotGrpcService {
                 Err(status)
             }
         }
+    }
+
+    async fn generate_bundle(
+        &self,
+        request: Request<GenerateBundleRequest>,
+    ) -> Result<Response<GenerateBundleResponse>, Status> {
+        let req = request.into_inner();
+        match self
+            .state
+            .bundles()
+            .generate_bundle(&req.org, &req.repo, req.force_base)
+            .await
+        {
+            Ok(manifest) => {
+                if let Some(latest) = manifest.bundles.last() {
+                    self.state.metrics().record_bundle_generated(
+                        latest.kind.as_str(),
+                        "ok",
+                        latest.size_bytes,
+                    );
+                }
+                self.state
+                    .metrics()
+                    .record_grpc_request("GenerateBundle", "OK");
+                Ok(Response::new(GenerateBundleResponse {
+                    manifest: Some(bundle_manifest_to_proto(manifest)),
+                }))
+            }
+            Err(err) => {
+                let kind = if req.force_base {
+                    "base"
+                } else {
+                    "incremental"
+                };
+                self.state
+                    .metrics()
+                    .record_bundle_generated(kind, "error", 0);
+                let status = match &err {
+                    DepotError::InvalidRepoId(_) => Status::invalid_argument(err.to_string()),
+                    DepotError::NotFound(_) => Status::not_found(err.to_string()),
+                    _ => Status::internal(err.to_string()),
+                };
+                self.state
+                    .metrics()
+                    .record_grpc_request("GenerateBundle", &format!("{:?}", status.code()));
+                Err(status)
+            }
+        }
+    }
+
+    async fn get_bundle_manifest(
+        &self,
+        request: Request<GetBundleManifestRequest>,
+    ) -> Result<Response<GetBundleManifestResponse>, Status> {
+        let req = request.into_inner();
+        match self.state.bundles().get_manifest(&req.org, &req.repo).await {
+            Ok(Some(manifest)) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("GetBundleManifest", "OK");
+                Ok(Response::new(GetBundleManifestResponse {
+                    manifest: Some(bundle_manifest_to_proto(manifest)),
+                }))
+            }
+            Ok(None) => {
+                self.state
+                    .metrics()
+                    .record_grpc_request("GetBundleManifest", "NOT_FOUND");
+                Err(Status::not_found(format!(
+                    "no bundle manifest found for '{}/{}'",
+                    req.org, req.repo
+                )))
+            }
+            Err(err) => {
+                let status = match &err {
+                    DepotError::InvalidRepoId(_) => Status::invalid_argument(err.to_string()),
+                    _ => Status::internal(err.to_string()),
+                };
+                self.state
+                    .metrics()
+                    .record_grpc_request("GetBundleManifest", &format!("{:?}", status.code()));
+                Err(status)
+            }
+        }
+    }
+}
+
+fn bundle_manifest_to_proto(m: BundleManifest) -> BundleManifestMsg {
+    BundleManifestMsg {
+        org: m.org,
+        repo: m.repo,
+        version: m.version,
+        heuristic: m.heuristic,
+        bundles: m
+            .bundles
+            .into_iter()
+            .map(|e| BundleEntryMsg {
+                id: e.id,
+                kind: e.kind.as_str().to_string(),
+                creation_token: e.creation_token,
+                sha256: e.sha256,
+                size_bytes: e.size_bytes,
+                object_key: e.object_key,
+                version_id: e.version_id.unwrap_or_default(),
+                refs: e.refs.into_iter().collect(),
+                created_at: e.created_at.to_rfc3339(),
+            })
+            .collect(),
     }
 }
 

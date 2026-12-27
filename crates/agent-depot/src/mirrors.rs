@@ -197,6 +197,19 @@ impl MirrorManager {
     /// or `git remote update --prune` if it already exists, followed by updating
     /// `<worktrees_dir>/<org>/.base/<repo>` to the default branch HEAD.
     pub async fn sync_repo(&self, repo: &RepoId, upstream_url: &str) -> Result<MirrorStatus> {
+        self.sync_repo_with_options(repo, upstream_url, None, false)
+            .await
+    }
+
+    /// Synchronize a repository mirror from `upstream_url` with optional Git `bundle-uri`
+    /// priming and partial-clone promisor filtering (`--filter=blob:none`).
+    pub async fn sync_repo_with_options(
+        &self,
+        repo: &RepoId,
+        upstream_url: &str,
+        bundle_uri: Option<&str>,
+        partial_clone: bool,
+    ) -> Result<MirrorStatus> {
         validate_upstream_url(upstream_url)?;
         let bare_path = self.layout.bare_path_for(repo)?;
         let base_path = self.layout.base_path_for(repo)?;
@@ -229,7 +242,14 @@ impl MirrorManager {
         }
 
         match self
-            .sync_repo_locked(repo, upstream_url, &bare_path, &base_path)
+            .sync_repo_locked(
+                repo,
+                upstream_url,
+                &bare_path,
+                &base_path,
+                bundle_uri,
+                partial_clone,
+            )
             .await
         {
             Ok(status) => {
@@ -482,6 +502,8 @@ impl MirrorManager {
         upstream_url: &str,
         bare_path: &Path,
         base_path: &Path,
+        bundle_uri: Option<&str>,
+        partial_clone: bool,
     ) -> Result<MirrorStatus> {
         if let Some(parent) = bare_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -514,8 +536,26 @@ impl MirrorManager {
                 DepotError::Mirror("temporary bare mirror path is not valid UTF-8".to_string())
             })?;
 
-            let clone_res =
-                run_git(parent, &["clone", "--mirror", "--", upstream_url, tmp_str]).await;
+            let mut clone_args: Vec<String> = Vec::new();
+            let normalized_bundle_uri = bundle_uri.map(str::trim).filter(|s| !s.is_empty());
+            if normalized_bundle_uri.is_some() {
+                clone_args.push("-c".to_string());
+                clone_args.push("transfer.bundleURI=true".to_string());
+            }
+            clone_args.push("clone".to_string());
+            clone_args.push("--mirror".to_string());
+            if partial_clone {
+                clone_args.push("--filter=blob:none".to_string());
+            }
+            if let Some(uri) = normalized_bundle_uri {
+                clone_args.push(format!("--bundle-uri={uri}"));
+            }
+            clone_args.push("--".to_string());
+            clone_args.push(upstream_url.to_string());
+            clone_args.push(tmp_str.to_string());
+
+            let clone_arg_refs: Vec<&str> = clone_args.iter().map(String::as_str).collect();
+            let clone_res = run_git(parent, &clone_arg_refs).await;
             if let Err(err) = clone_res {
                 let _ = tokio::fs::remove_dir_all(&tmp_path).await;
                 return Err(err);
@@ -553,8 +593,9 @@ impl MirrorManager {
     }
 }
 
-/// Configure safe garbage-collection guards on a bare mirror so objects referenced
-/// by `.base` or active task worktrees are never pruned mid-task.
+/// Configure safe garbage-collection guards and partial-clone promisor flags on a bare mirror
+/// so objects referenced by `.base` or active task worktrees are never pruned mid-task and
+/// downstream pods/nodes can clone with `--filter=blob:none`.
 async fn configure_bare_mirror_gc_guards(bare_path: &Path) -> Result<()> {
     for (key, value) in [
         ("gc.pruneExpire", "never"),
@@ -562,6 +603,8 @@ async fn configure_bare_mirror_gc_guards(bare_path: &Path) -> Result<()> {
         ("gc.worktreePruneExpire", "never"),
         ("repack.writeBitmaps", "false"),
         ("gc.cruftPacks", "true"),
+        ("uploadpack.allowFilter", "true"),
+        ("uploadpack.allowAnySHA1InWant", "true"),
     ] {
         run_git(bare_path, &["config", key, value]).await?;
     }

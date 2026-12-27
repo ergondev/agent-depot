@@ -6,8 +6,8 @@ use std::time::Instant;
 use tokio::sync::Notify;
 
 use agent_depot::{
-    BackupManager, CargoSparseCache, Config, IconStore, LfsStore, MirrorManager, NodeStatus,
-    NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION, WorktreeManager,
+    BackupManager, BundleManager, CargoSparseCache, Config, IconStore, LfsStore, MirrorManager,
+    NodeStatus, NpmCache, ObjectStore, OciCache, ProjectionConfig, VERSION, WorktreeManager,
     build_object_store,
 };
 
@@ -39,6 +39,7 @@ struct AppStateInner {
     peer_sync_notify: Arc<Notify>,
     object_store: Arc<dyn ObjectStore>,
     backups: BackupManager,
+    bundles: BundleManager,
     lfs: LfsStore,
 }
 
@@ -109,6 +110,9 @@ impl AppState {
             config.backup.default_ref.clone(),
         )
         .with_retention_count(config.backup.retention_count);
+        let bundles = BundleManager::new(mirrors.clone(), object_store.clone())
+            .with_max_chain_length(config.sync.bundle_max_chain_length)
+            .with_bundle_uri_base_url(config.sync.bundle_uri_base_url.clone());
         let lfs = LfsStore::new(object_store.clone(), config.lfs.max_object_bytes);
 
         Ok(Self {
@@ -130,6 +134,7 @@ impl AppState {
                 peer_sync_notify: Arc::new(Notify::new()),
                 object_store,
                 backups,
+                bundles,
                 lfs,
             }),
         })
@@ -214,6 +219,11 @@ impl AppState {
     /// Borrow the git archive [`BackupManager`].
     pub fn backups(&self) -> &BackupManager {
         &self.inner.backups
+    }
+
+    /// Borrow the Git `bundle-uri` [`BundleManager`].
+    pub fn bundles(&self) -> &BundleManager {
+        &self.inner.bundles
     }
 
     /// Borrow the bucket-backed Git LFS [`LfsStore`].

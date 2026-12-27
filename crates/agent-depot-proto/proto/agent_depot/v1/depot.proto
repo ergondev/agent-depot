@@ -17,6 +17,8 @@ service DepotService {
   rpc EvictCache(EvictCacheRequest) returns (EvictCacheResponse);
   rpc TriggerBackup(TriggerBackupRequest) returns (TriggerBackupResponse);
   rpc ListBackups(ListBackupsRequest) returns (ListBackupsResponse);
+  rpc GenerateBundle(GenerateBundleRequest) returns (GenerateBundleResponse);
+  rpc GetBundleManifest(GetBundleManifestRequest) returns (GetBundleManifestResponse);
 }
 
 message GetStatusRequest {}
@@ -233,4 +235,43 @@ message ListBackupsRequest {
 
 message ListBackupsResponse {
   repeated BackupManifestMsg backups = 1;
+}
+
+message BundleEntryMsg {
+  string id = 1;
+  string kind = 2;
+  uint64 creation_token = 3;
+  string sha256 = 4;
+  uint64 size_bytes = 5;
+  string object_key = 6;
+  string version_id = 7;
+  map<string, string> refs = 8;
+  string created_at = 9;
+}
+
+message BundleManifestMsg {
+  string org = 1;
+  string repo = 2;
+  uint32 version = 3;
+  string heuristic = 4;
+  repeated BundleEntryMsg bundles = 5;
+}
+
+message GenerateBundleRequest {
+  string org = 1;
+  string repo = 2;
+  bool force_base = 3;
+}
+
+message GenerateBundleResponse {
+  BundleManifestMsg manifest = 1;
+}
+
+message GetBundleManifestRequest {
+  string org = 1;
+  string repo = 2;
+}
+
+message GetBundleManifestResponse {
+  BundleManifestMsg manifest = 1;
 }

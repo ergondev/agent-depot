@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_depot::{DepotError, ForgeEvent, IconStore, MirrorManager, RepoId, Result};
+use agent_depot::{
+    BundleManager, DepotError, ForgeEvent, IconStore, MirrorManager, RepoId, Result,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
@@ -89,6 +91,8 @@ pub struct DepotReconcileHandler {
     metrics: Metrics,
     webhooks: WebhookRegistry,
     peer_sync_notify: Arc<Notify>,
+    bundles: Option<BundleManager>,
+    bundles_enabled: bool,
 }
 
 impl DepotReconcileHandler {
@@ -106,7 +110,17 @@ impl DepotReconcileHandler {
             metrics,
             webhooks,
             peer_sync_notify,
+            bundles: None,
+            bundles_enabled: false,
         }
+    }
+
+    /// Attach a [`BundleManager`] so hub mirror syncs refresh the Git `bundle-uri` chain
+    /// when `bundles_enabled` is `true`.
+    pub fn with_bundles(mut self, bundles: BundleManager, bundles_enabled: bool) -> Self {
+        self.bundles = Some(bundles);
+        self.bundles_enabled = bundles_enabled;
+        self
     }
 
     async fn sync_single_repo(&self, repo: &RepoId, known_clone_url: Option<&str>) -> Result<bool> {
@@ -185,6 +199,30 @@ impl DepotReconcileHandler {
                     && let Err(err) = f.on_mirror_synced(&status).await
                 {
                     warn!(repo = %repo, error = %err, "forge on_mirror_synced hook failed");
+                }
+
+                if self.bundles_enabled
+                    && let Some(bundles) = self.bundles.as_ref()
+                {
+                    match bundles
+                        .generate_bundle(&repo.owner, &repo.name, false)
+                        .await
+                    {
+                        Ok(manifest) => {
+                            if let Some(latest) = manifest.bundles.last() {
+                                self.metrics.record_bundle_generated(
+                                    latest.kind.as_str(),
+                                    "ok",
+                                    latest.size_bytes,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(repo = %repo, error = %err, "failed to refresh git bundle chain after mirror sync");
+                            self.metrics
+                                .record_bundle_generated("incremental", "error", 0);
+                        }
+                    }
                 }
 
                 Ok(icon_updated)

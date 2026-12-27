@@ -1,6 +1,7 @@
 //! Standalone HTTP and gRPC daemon runtime for `agent-depot`.
 
 pub mod backup_service;
+pub mod bundles_service;
 pub mod cache_service;
 pub mod grpc;
 pub mod http;
@@ -91,13 +92,16 @@ impl DepotServer {
         )
         .map_err(|e| DepotError::Internal(format!("failed to initialize metrics: {e}")))?;
 
-        let handler = Arc::new(DepotReconcileHandler::new(
-            state.mirrors().clone(),
-            state.icon_store().clone(),
-            state.metrics().clone(),
-            webhooks,
-            state.peer_sync_notify(),
-        ));
+        let handler = Arc::new(
+            DepotReconcileHandler::new(
+                state.mirrors().clone(),
+                state.icon_store().clone(),
+                state.metrics().clone(),
+                webhooks,
+                state.peer_sync_notify(),
+            )
+            .with_bundles(state.bundles().clone(), state.config().sync.bundles_enabled),
+        );
 
         Ok(Self {
             state,

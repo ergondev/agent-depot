@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use agent_depot::ProbeResponse;
 
 use crate::backup_service;
+use crate::bundles_service;
 use crate::cache_service;
 use crate::icons_service::{
     get_icon_manifest_http, get_org_icon_http, get_repo_icon_http, put_org_icon_http,
@@ -45,6 +46,7 @@ pub fn router(state: AppState) -> Router {
         .merge(worktrees_service::routes())
         .merge(cache_service::routes())
         .merge(backup_service::routes())
+        .merge(bundles_service::routes())
         .merge(lfs_service::routes())
         .merge(mcp_service::routes())
         .route("/webhooks/github", post(handle_github_webhook))
