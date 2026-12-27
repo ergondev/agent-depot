@@ -7,6 +7,7 @@ pub mod artefacts;
 pub mod backup;
 pub mod bundles;
 pub mod cache;
+pub mod catalogue_classes;
 pub mod client;
 pub mod config;
 pub mod domain;
@@ -42,6 +43,13 @@ pub use cache::{
     OciFetchResponse, SharedBuildCache, SharedBuildCacheStats, extract_bearer_token, is_sha256_hex,
     matches_write_token, normalize_package_name, parse_bearer_challenge, parse_sha256_digest,
     rewrite_packument_tarballs, validate_build_digest, validate_build_tool, validate_trust_domain,
+};
+pub use catalogue_classes::{
+    CrossNodeTransferManifest, FileClassDurability, FileClassSpec, FileClassTier,
+    FileClassWriterModel, REDACTED_EXPORT_SCHEMA_VERSION, RedactedExportManifest,
+    STORAGE_INVENTORY_SCHEMA_VERSION, StorageInventoryEntry, StorageInventorySnapshot,
+    TRANSFER_MANIFEST_SCHEMA_VERSION, TransferConflictPolicy, canonical_file_classes,
+    find_file_class, validate_inventory_snapshot, validate_transfer_manifest,
 };
 pub use client::{
     DepotClient, DepotGrpcClient, DepotHttpClient, DepotNodeClient, EmbeddedDepotClient,
@@ -80,9 +88,10 @@ pub use mcp::{
     TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE,
     TOOL_GENERATE_BUNDLE, TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS,
     TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES, TOOL_PROJECT_BUCKET_ACCESS_CHECK,
-    TOOL_SCRATCH_CONTRACT_RESOLVE, TOOL_STORAGE_CONTRACT_GET, TOOL_SWEEP_WORKTREES,
-    TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP, authenticate_mcp_request, dispatch_mcp_request,
-    is_destructive_tool, negotiate_protocol_version, rpc_code, tool_definitions,
+    TOOL_SCRATCH_CONTRACT_RESOLVE, TOOL_STORAGE_CONTRACT_GET, TOOL_STORAGE_FILE_CLASSES_LIST,
+    TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP, authenticate_mcp_request,
+    dispatch_mcp_request, is_destructive_tool, negotiate_protocol_version, rpc_code,
+    tool_definitions,
 };
 pub use mirrors::{MirrorLayout, MirrorManager};
 pub use project_access::{

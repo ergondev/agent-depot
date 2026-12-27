@@ -2,10 +2,12 @@
 //! resolution, and mount-overlap validation.
 
 use agent_depot::{
-    DepotError, PROJECT_ACCESS_SCHEMA_VERSION, ProjectAccessCaller, ProjectAccessDecision,
-    ProjectAccessOperation, ProjectResourceMeta, ResolveScratchRequest,
-    canonical_storage_catalogue, evaluate_project_access, resolve_scratch_contract,
-    validate_mounts_against_protected,
+    CrossNodeTransferManifest, DepotError, FileClassSpec, PROJECT_ACCESS_SCHEMA_VERSION,
+    ProjectAccessCaller, ProjectAccessDecision, ProjectAccessOperation, ProjectResourceMeta,
+    ResolveScratchRequest, STORAGE_CATALOGUE_SCHEMA_VERSION, StorageInventorySnapshot,
+    canonical_file_classes, canonical_storage_catalogue, evaluate_project_access,
+    resolve_scratch_contract, validate_inventory_snapshot, validate_mounts_against_protected,
+    validate_transfer_manifest,
 };
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -41,6 +43,27 @@ pub struct EvaluateProjectAccessResponse {
     pub decision: ProjectAccessDecision,
 }
 
+/// Response body for `GET /v1/contracts/file-classes`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FileClassesResponse {
+    pub schema_version: String,
+    pub file_classes: Vec<FileClassSpec>,
+}
+
+/// Response body for `POST /v1/contracts/inventory/validate`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ValidateInventoryResponse {
+    pub valid: bool,
+    pub entry_count: usize,
+}
+
+/// Response body for `POST /v1/contracts/transfer-manifest/validate`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ValidateTransferManifestResponse {
+    pub valid: bool,
+    pub transfer_id: String,
+}
+
 #[derive(Debug, Serialize)]
 struct ErrorBody {
     error: String,
@@ -50,6 +73,15 @@ struct ErrorBody {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/contracts/storage", get(get_storage_contract_http))
+        .route("/v1/contracts/file-classes", get(get_file_classes_http))
+        .route(
+            "/v1/contracts/inventory/validate",
+            post(validate_inventory_http),
+        )
+        .route(
+            "/v1/contracts/transfer-manifest/validate",
+            post(validate_transfer_manifest_http),
+        )
         .route("/v1/contracts/validate-mounts", post(validate_mounts_http))
         .route(
             "/v1/contracts/project-access/evaluate",
@@ -64,6 +96,46 @@ pub fn routes() -> Router<AppState> {
 async fn get_storage_contract_http(State(state): State<AppState>) -> impl IntoResponse {
     let contract = canonical_storage_catalogue(state.config());
     (StatusCode::OK, Json(contract))
+}
+
+async fn get_file_classes_http() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(FileClassesResponse {
+            schema_version: STORAGE_CATALOGUE_SCHEMA_VERSION.to_string(),
+            file_classes: canonical_file_classes(),
+        }),
+    )
+}
+
+async fn validate_inventory_http(Json(snapshot): Json<StorageInventorySnapshot>) -> Response {
+    match validate_inventory_snapshot(&snapshot) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(ValidateInventoryResponse {
+                valid: true,
+                entry_count: snapshot.entries.len(),
+            }),
+        )
+            .into_response(),
+        Err(err) => depot_error_to_http(err),
+    }
+}
+
+async fn validate_transfer_manifest_http(
+    Json(manifest): Json<CrossNodeTransferManifest>,
+) -> Response {
+    match validate_transfer_manifest(&manifest) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(ValidateTransferManifestResponse {
+                valid: true,
+                transfer_id: manifest.transfer_id,
+            }),
+        )
+            .into_response(),
+        Err(err) => depot_error_to_http(err),
+    }
 }
 
 async fn resolve_scratch_contract_http(

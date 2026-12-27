@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-depot/schemas/storage-inventory-v1.schema.json",
+  "title": "StorageInventoryV1",
+  "description": "Machine-readable storage inventory snapshot grouped by canonical file class.",
+  "type": "object",
+  "required": ["schema_version", "captured_at", "node_id", "stale", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "agent-depot.storage-inventory.v1"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time",
+      "minLength": 1
+    },
+    "node_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stale": {
+      "type": "boolean"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StorageInventoryEntry"
+      }
+    }
+  },
+  "$defs": {
+    "FileClassId": {
+      "type": "string",
+      "enum": [
+        "reports",
+        "editable_docs",
+        "media_generated",
+        "model_weights",
+        "downloads",
+        "exports",
+        "provider_identities",
+        "transcript_archive",
+        "session_restore",
+        "control_plane_state",
+        "mirror_lfs_quarantine",
+        "oci_layers",
+        "filedeck_trash",
+        "external_drives"
+      ]
+    },
+    "FileClassTier": {
+      "type": "string",
+      "enum": ["A", "B", "C", "D", "E", "HostInfra"]
+    },
+    "StorageInventoryEntry": {
+      "type": "object",
+      "required": [
+        "class_id",
+        "tier",
+        "owner",
+        "node",
+        "backing_store",
+        "used_bytes",
+        "retention_policy",
+        "encrypted",
+        "evidence_timestamp"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "class_id": {
+          "$ref": "#/$defs/FileClassId"
+        },
+        "tier": {
+          "$ref": "#/$defs/FileClassTier"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "node": {
+          "type": "string",
+          "minLength": 1
+        },
+        "backing_store": {
+          "type": "string",
+          "minLength": 1
+        },
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "capacity_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "object_count": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "retention_policy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rpo_seconds": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "rto_seconds": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "evidence_timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

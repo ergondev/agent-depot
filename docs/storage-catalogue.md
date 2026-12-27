@@ -140,6 +140,45 @@ The following environment variable names are reserved by the storage catalogue c
 - `ERGON_SCRATCH_SOFT_QUOTA_PCT`
 - `ERGON_SCRATCH_TTL_SECONDS`
 
+## Canonical 14-Class File Lifecycle Matrix
+
+`agent-depot` publishes a machine-readable registry of 14 storage file classes via `GET /v1/contracts/file-classes`, the `storage_file_classes_list` MCP tool (`contracts:read`), and `agent-depot contracts file-classes`.
+
+| Class ID | Tier | Durability | Default Mount / Prefix | Writer Model | Retention Policy | Backup | Encrypted |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `reports` | `D` | `durable` | `/artefacts/reports` | `content_addressed_append` | `long_term_versioned` | Yes | No |
+| `editable_docs` | `D` | `durable` | `/artefacts/docs` | `single_writer_locked` | `long_term_revisioned` | Yes | No |
+| `media_generated` | `D` | `durable` | `/artefacts/media` | `content_addressed_append` | `long_term_outputs_cached_intermediates` | Yes | No |
+| `model_weights` | `C` | `rebuildable` | `/cache/hf` | `multi_reader_single_warmer` | `pinned_digest_lru` | No | No |
+| `downloads` | `E` | `volatile` | `/scratch/downloads` | `ephemeral_unmanaged` | `transient_ttl_promote_to_tier_c_or_d` | No | No |
+| `exports` | `D` | `durable` | `/artefacts/exports` | `content_addressed_append` | `explicit_manifest_retention` | Yes | No |
+| `provider_identities` | `HostInfra` | `durable` | `host-infra://provider-identities` | `single_writer_locked` | `quota_archive_policy` | Yes | Yes |
+| `transcript_archive` | `D` | `durable` | `/artefacts/transcripts` | `content_addressed_append` | `encrypted_archive_reconciled` | Yes | Yes |
+| `session_restore` | `D` | `durable` | `/artefacts/session-restore/objects/v1` | `content_addressed_append` | `explicit_ttl_orphan_cleanup` | Yes | Yes |
+| `control_plane_state` | `HostInfra` | `durable` | `host-infra://control-plane-state` | `single_writer_locked` | `wal_backup_and_restore_drills` | Yes | Yes |
+| `mirror_lfs_quarantine` | `B` | `durable` | `/workspace` | `single_writer_locked` | `fsck_no_autodelete_reachable` | Yes | No |
+| `oci_layers` | `A` | `immutable` | `/opt` | `read_only` | `gc_with_emergency_headroom` | No | No |
+| `filedeck_trash` | `E` | `volatile` | `/scratch/trash` | `ephemeral_unmanaged` | `age_bytes_owner_dry_run_sweep` | No | No |
+| `external_drives` | `HostInfra` | `unsupported` | `unsupported://external-drives` | `unsupported` | `unsupported_by_default` | No | Yes |
+
+### `external_drives` Unsupported-by-Default Policy
+
+USB, Thunderbolt, removable, and external NAS drives (`external_drives`) are explicitly marked `durability: unsupported` and `writer_model: unsupported` by default. Cross-node transfer manifests that reference `external_drives` as a source or destination are rejected until an owner-approved, checksummed, quarantined import/export gateway is enabled.
+
+### Storage Inventory (`storage-inventory-v1`)
+
+`schemaVersion`: `agent-depot.storage-inventory.v1`
+`schema`: [`schemas/storage-inventory-v1.schema.json`](../schemas/storage-inventory-v1.schema.json)
+
+`StorageInventorySnapshot` records per-node storage usage by canonical file class (`class_id`, `tier`, `owner`, `node`, `backing_store`, `used_bytes`, optional `capacity_bytes` and `object_count`, `retention_policy`, optional `rpo_seconds` and `rto_seconds`, `encrypted`, and `evidence_timestamp`). Validate snapshots via `POST /v1/contracts/inventory/validate`, which rejects unknown `class_id` values, empty required fields, and inconsistent byte counts (`used_bytes > capacity_bytes`).
+
+### Cross-Node Transfer Manifest (`transfer-manifest-v1`)
+
+`schemaVersion`: `agent-depot.transfer-manifest.v1`
+`schema`: [`schemas/transfer-manifest-v1.schema.json`](../schemas/transfer-manifest-v1.schema.json)
+
+`CrossNodeTransferManifest` defines integrity-verified cross-node transfers with lowercase 64-character hex `sha256`, `size_bytes`, optional `resume_token`, `conflict_policy` (`fail`, `overwrite_if_newer`, `content_addressed_dedup`, `single_writer_revision_check`), `created_at`, and `audit_actor`. Validation rejects bad digests, unknown file classes, `external_drives` transfers, and durable or immutable sources targeting `filedeck_trash` or `/scratch/...` paths. Validate manifests via `POST /v1/contracts/transfer-manifest/validate` or `agent-depot contracts validate-transfer-manifest --file <path>`.
+
 ## Compatibility Contracts
 
 The repository root [`compatibility.json`](../compatibility.json) declares published contracts and peer compatibility ranges following `agent-foundry.compatibility.v1` ([`schemas/compatibility-v1.schema.json`](../schemas/compatibility-v1.schema.json)).
@@ -152,6 +191,8 @@ The repository root [`compatibility.json`](../compatibility.json) declares publi
 | `project-access-v1` | `1.0.0` | `schemas/project-access-v1.schema.json` | `docs/storage-catalogue.md` |
 | `shared-cache-v1` | `1.0.0` | `schemas/cache-stats.schema.json` | `docs/storage-catalogue.md` |
 | `compatibility-v1` | `1.0.0` | `schemas/compatibility-v1.schema.json` | `docs/storage-catalogue.md` |
+| `storage-inventory-v1` | `1.0.0` | `schemas/storage-inventory-v1.schema.json` | `docs/storage-catalogue.md` |
+| `transfer-manifest-v1` | `1.0.0` | `schemas/transfer-manifest-v1.schema.json` | `docs/storage-catalogue.md` |
 
 Peer repositories aligned with this manifest:
 

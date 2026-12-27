@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-depot/schemas/transfer-manifest-v1.schema.json",
+  "title": "TransferManifestV1",
+  "description": "Integrity-verified cross-node transfer manifest between canonical storage file classes.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "transfer_id",
+    "source_node",
+    "destination_node",
+    "source_class_id",
+    "destination_class_id",
+    "source_path",
+    "destination_path",
+    "sha256",
+    "size_bytes",
+    "conflict_policy",
+    "created_at",
+    "audit_actor"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "agent-depot.transfer-manifest.v1"
+    },
+    "transfer_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "destination_node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_class_id": {
+      "$ref": "#/$defs/FileClassId"
+    },
+    "destination_class_id": {
+      "$ref": "#/$defs/FileClassId"
+    },
+    "source_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "destination_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "size_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "resume_token": {
+      "type": ["string", "null"]
+    },
+    "conflict_policy": {
+      "type": "string",
+      "enum": [
+        "fail",
+        "overwrite_if_newer",
+        "content_addressed_dedup",
+        "single_writer_revision_check"
+      ]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "minLength": 1
+    },
+    "audit_actor": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "$defs": {
+    "FileClassId": {
+      "type": "string",
+      "enum": [
+        "reports",
+        "editable_docs",
+        "media_generated",
+        "model_weights",
+        "downloads",
+        "exports",
+        "provider_identities",
+        "transcript_archive",
+        "session_restore",
+        "control_plane_state",
+        "mirror_lfs_quarantine",
+        "oci_layers",
+        "filedeck_trash",
+        "external_drives"
+      ]
+    }
+  }
+}
