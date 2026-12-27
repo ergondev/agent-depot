@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-depot/schemas/artefact-snapshot.schema.json",
+  "title": "ArtefactSnapshotV1",
+  "description": "Manifest describing a bucket-backed stateful artefact snapshot in Tier D (/artefacts/{namespace}).",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "snapshot_id",
+    "namespace",
+    "created_at",
+    "total_files",
+    "total_bytes",
+    "entries"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "agent-depot.artefact-snapshot.v1"
+    },
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parent_snapshot_id": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "volume": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "total_files": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "total_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "git_repo": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "git_ref": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "git_bundle_uri": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "size_bytes", "sha256"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+          "content_type": { "type": ["string", "null"] },
+          "object_key": { "type": ["string", "null"] },
+          "etag": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

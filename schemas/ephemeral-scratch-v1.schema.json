@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-depot/schemas/ephemeral-scratch-v1.schema.json",
+  "title": "EphemeralScratchV1",
+  "description": "Marker file and quota contract for the ephemeral /scratch mount (/scratch/.EPHEMERAL_SCRATCH).",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "mountPath",
+    "ephemeral",
+    "filesystem",
+    "mountOptions",
+    "reclaimThresholdPct",
+    "softQuotaPct"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "agent-depot.ephemeral-scratch.v1"
+    },
+    "mountPath": {
+      "const": "/scratch"
+    },
+    "ephemeral": {
+      "const": true
+    },
+    "filesystem": {
+      "const": "xfs"
+    },
+    "mountOptions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "reclaimThresholdPct": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "softQuotaPct": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "quotaBytes": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "ttlSeconds": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "projectId": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "createdAt": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false
+}

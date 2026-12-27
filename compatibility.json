@@ -1,0 +1,51 @@
+{
+  "schemaVersion": "agent-foundry.compatibility.v1",
+  "repository": "ergondev/agent-depot",
+  "version": "0.1.0",
+  "nextVersion": "0.2.0",
+  "contracts": {
+    "storage-catalogue-v1": {
+      "version": "1.0.0",
+      "schemaPath": "schemas/storage-catalogue-v1.schema.json",
+      "specPath": "docs/storage-catalogue.md"
+    },
+    "ephemeral-scratch-v1": {
+      "version": "1.0.0",
+      "schemaPath": "schemas/ephemeral-scratch-v1.schema.json",
+      "specPath": "docs/ephemeral-scratch-contract.md"
+    },
+    "artefact-store-v1": {
+      "version": "1.0.0",
+      "schemaPath": "schemas/artefact-snapshot.schema.json",
+      "specPath": "docs/storage-catalogue.md"
+    },
+    "shared-cache-v1": {
+      "version": "1.0.0",
+      "schemaPath": "schemas/cache-stats.schema.json",
+      "specPath": "docs/storage-catalogue.md"
+    },
+    "compatibility-v1": {
+      "version": "1.0.0",
+      "schemaPath": "schemas/compatibility-v1.schema.json",
+      "specPath": "docs/storage-catalogue.md"
+    }
+  },
+  "peers": {
+    "agent-foundry": {
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": ["compatibility-v1"]
+    },
+    "agent-toolset": {
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": ["catalogue-v1", "compatibility-v1"]
+    },
+    "agent-resource": {
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": ["storage-mount-v1", "compatibility-v1"]
+    },
+    "ergon": {
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": ["storage-catalogue-v1", "ephemeral-scratch-v1", "compatibility-v1"]
+    }
+  }
+}

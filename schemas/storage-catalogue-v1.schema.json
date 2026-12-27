@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-depot/schemas/storage-catalogue-v1.schema.json",
+  "title": "StorageCatalogueV1",
+  "description": "Canonical 5-tier zero-overlap container storage mount catalogue for agent-depot.",
+  "type": "object",
+  "required": ["schemaVersion", "tiers", "fixedMounts", "reservedEnv"],
+  "properties": {
+    "schemaVersion": {
+      "const": "agent-depot.storage-catalogue.v1"
+    },
+    "tiers": {
+      "type": "object",
+      "required": ["tierA", "tierB", "tierC", "tierD", "tierE"],
+      "properties": {
+        "tierA": {
+          "type": "object",
+          "description": "Read-only OCI toolsets managed by agent-toolset.",
+          "required": ["name", "readOnly", "paths"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "readOnly": { "const": true },
+            "paths": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^/" },
+              "minItems": 1
+            },
+            "cachePath": { "type": ["string", "null"], "pattern": "^/" }
+          },
+          "additionalProperties": false
+        },
+        "tierB": {
+          "type": "object",
+          "description": "Git source and 3-layer task worktrees.",
+          "required": ["name", "mountPath", "layers"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "mountPath": { "const": "/workspace" },
+            "layers": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["bare-mirror", "base", "worktree"] },
+              "minItems": 1
+            },
+            "bundleUri": { "type": "boolean" },
+            "partialClone": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        "tierC": {
+          "type": "object",
+          "description": "Rebuildable shared caches with tiered NVMe, peer/hub, and S3-compatible L2.",
+          "required": ["name", "mountPath", "subpaths", "socketDir", "env"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "mountPath": { "const": "/cache" },
+            "subpaths": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "minItems": 1
+            },
+            "socketDir": { "const": "/run/ergon/cache" },
+            "trustDomainIsolation": { "type": "boolean" },
+            "env": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          },
+          "additionalProperties": false
+        },
+        "tierD": {
+          "type": "object",
+          "description": "Bucket-backed stateful artefacts and builds.",
+          "required": ["name", "mountPath", "accessModes", "env"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "mountPath": { "const": "/artefacts" },
+            "accessModes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": ["snapshot-migrate", "direct-parent-mount"]
+              },
+              "minItems": 1
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          },
+          "additionalProperties": false
+        },
+        "tierE": {
+          "type": "object",
+          "description": "Ephemeral per-task scratch mount.",
+          "required": ["name", "mountPath", "markerFile", "ephemeral", "reclaimThresholdPct", "softQuotaPct"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "mountPath": { "const": "/scratch" },
+            "markerFile": { "const": "/scratch/.EPHEMERAL_SCRATCH" },
+            "ephemeral": { "const": true },
+            "filesystem": { "const": "xfs" },
+            "mountOptions": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "reclaimThresholdPct": { "type": "integer", "minimum": 1, "maximum": 100 },
+            "softQuotaPct": { "type": "integer", "minimum": 1, "maximum": 100 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "fixedMounts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["/workspace", "/scratch", "/cache", "/artefacts", "/run/ergon/cache"]
+      },
+      "uniqueItems": true,
+      "minItems": 5
+    },
+    "reservedEnv": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "toolsetCachePathPolicy": {
+      "type": "object",
+      "properties": {
+        "singleToolsetScopedString": { "const": true },
+        "sharedCachesTier": { "const": "tierC" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
