@@ -93,7 +93,7 @@ async fn http_contracts_scratch_resolve_validate_mounts_and_mcp_scopes() {
     assert_eq!(storage_resp.status(), StatusCode::OK);
     let catalogue: StorageCatalogueContract = storage_resp.json().await.unwrap();
     assert_eq!(catalogue.schema_version, STORAGE_CATALOGUE_SCHEMA_VERSION);
-    assert_eq!(catalogue.fixed_mounts.len(), 5);
+    assert_eq!(catalogue.fixed_mounts.len(), 6);
     assert_eq!(catalogue.tiers.tier_e.mount_path, "/scratch");
     assert_eq!(
         catalogue.tiers.tier_e.marker_file,

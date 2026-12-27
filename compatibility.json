@@ -43,6 +43,11 @@
       "version": "1.0.0",
       "schemaPath": "schemas/transfer-manifest-v1.schema.json",
       "specPath": "docs/storage-catalogue.md"
+    },
+    "external-mounts-v1": {
+      "version": "1.0.0",
+      "schemaPath": "schemas/external-mounts-v1.schema.json",
+      "specPath": "docs/storage-catalogue.md"
     }
   },
   "peers": {

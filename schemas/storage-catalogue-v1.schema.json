@@ -115,10 +115,10 @@
       "type": "array",
       "items": {
         "type": "string",
-        "enum": ["/workspace", "/scratch", "/cache", "/artefacts", "/run/ergon/cache"]
+        "enum": ["/workspace", "/scratch", "/cache", "/artefacts", "/external", "/run/ergon/cache"]
       },
       "uniqueItems": true,
-      "minItems": 5
+      "minItems": 6
     },
     "reservedEnv": {
       "type": "array",

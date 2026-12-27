@@ -4,9 +4,10 @@ use std::process::ExitCode;
 
 use agent_depot::{
     Config, CreateSnapshotRequest, CreateWorktreeParams, CrossNodeTransferManifest, DepotClient,
-    DepotGrpcClient, DepotHttpClient, LogFormat, MirrorSyncParams, ObservabilityConfig,
-    ResolveArtefactMountRequest, ResolveScratchRequest, STORAGE_CATALOGUE_SCHEMA_VERSION, SyncMode,
-    VERSION, canonical_file_classes, canonical_storage_catalogue, resolve_scratch_contract,
+    DepotGrpcClient, DepotHttpClient, ExternalMountSpec, LogFormat, MirrorSyncParams,
+    ObservabilityConfig, ProjectAccessCaller, ProjectAccessOperation, ResolveArtefactMountRequest,
+    ResolveScratchRequest, STORAGE_CATALOGUE_SCHEMA_VERSION, SyncMode, VERSION,
+    canonical_file_classes, canonical_storage_catalogue, resolve_scratch_contract,
     validate_mounts_against_protected, validate_transfer_manifest, verify_scratch_marker,
     write_scratch_marker,
 };
@@ -150,6 +151,69 @@ enum Commands {
     Scratch {
         #[command(subcommand)]
         action: ScratchCommands,
+    },
+
+    /// Manage external partition and drive mounts (`external-mounts-v1`).
+    ExternalMounts {
+        #[command(subcommand)]
+        action: ExternalMountsCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExternalMountsCommands {
+    /// List registered external mounts from an agent-depot node.
+    List {
+        #[command(flatten)]
+        target: TargetArgs,
+    },
+
+    /// Register or replace an external mount from a JSON specification file.
+    Register {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Path to an external-mounts-v1 JSON spec file.
+        #[arg(long)]
+        file: PathBuf,
+    },
+
+    /// Resolve a container mount plan and evaluate project-access-v1.
+    Plan {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Registered external mount identifier.
+        mount_id: String,
+
+        /// Caller principal identifier.
+        #[arg(long)]
+        principal: String,
+
+        /// Caller project identifier (optional).
+        #[arg(long)]
+        project_id: Option<String>,
+
+        /// Mark caller as verified.
+        #[arg(long, default_value_t = false)]
+        verified: bool,
+
+        /// Optional requested operation override (read, edit, delete_resource, admin).
+        #[arg(long)]
+        operation: Option<String>,
+    },
+
+    /// List directory entries inside a registered external mount.
+    Ls {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Registered external mount identifier.
+        mount_id: String,
+
+        /// Optional relative or confined subpath.
+        #[arg(long, default_value = "")]
+        path: String,
     },
 }
 
@@ -1198,6 +1262,117 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                 print_json(&contract)?;
             }
         },
+        Commands::ExternalMounts { action } => {
+            let http = reqwest::Client::new();
+            match action {
+                ExternalMountsCommands::List { target } => {
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = http
+                        .get(format!("{base}/v1/external-mounts"))
+                        .send()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    print_json(&body)?;
+                }
+                ExternalMountsCommands::Register { target, file } => {
+                    let raw = std::fs::read_to_string(&file)?;
+                    let spec: ExternalMountSpec = serde_json::from_str(&raw)?;
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = http
+                        .post(format!("{base}/v1/external-mounts"))
+                        .json(&spec)
+                        .send()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+                ExternalMountsCommands::Plan {
+                    target,
+                    mount_id,
+                    principal,
+                    project_id,
+                    verified,
+                    operation,
+                } => {
+                    let op = match operation.as_deref() {
+                        None => None,
+                        Some("read") => Some(ProjectAccessOperation::Read),
+                        Some("edit") => Some(ProjectAccessOperation::Edit),
+                        Some("delete_resource") => Some(ProjectAccessOperation::DeleteResource),
+                        Some("admin") => Some(ProjectAccessOperation::Admin),
+                        Some(other) => {
+                            return Err(agent_depot::DepotError::Config(format!(
+                                "invalid operation '{other}': expected read, edit, delete_resource, or admin"
+                            )));
+                        }
+                    };
+                    let base = target.endpoint.trim_end_matches('/');
+                    let payload = serde_json::json!({
+                        "caller": ProjectAccessCaller {
+                            principal_id: principal,
+                            project_id,
+                            verified,
+                        },
+                        "operation": op,
+                    });
+                    let resp = http
+                        .post(format!("{base}/v1/external-mounts/{mount_id}/plan"))
+                        .json(&payload)
+                        .send()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+                ExternalMountsCommands::Ls {
+                    target,
+                    mount_id,
+                    path,
+                } => {
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = http
+                        .get(format!("{base}/v1/external-mounts/{mount_id}/ls"))
+                        .query(&[("path", path.as_str())])
+                        .send()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+            }
+        }
     }
 
     Ok(())

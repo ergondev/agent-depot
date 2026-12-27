@@ -5,6 +5,7 @@ pub mod backup_service;
 pub mod bundles_service;
 pub mod cache_service;
 pub mod contracts_service;
+pub mod external_mounts_service;
 pub mod grpc;
 pub mod http;
 pub mod icons_service;

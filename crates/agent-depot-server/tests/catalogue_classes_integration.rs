@@ -100,7 +100,10 @@ async fn http_file_classes_inventory_transfer_manifest_and_mcp_tool() {
     assert_eq!(body.schema_version, STORAGE_CATALOGUE_SCHEMA_VERSION);
     assert_eq!(body.file_classes.len(), 14);
     assert!(body.file_classes.iter().any(|c| {
-        c.id == "external_drives" && c.durability == FileClassDurability::Unsupported
+        c.id == "external_drives"
+            && c.durability == FileClassDurability::Durable
+            && c.writer_model == agent_depot::FileClassWriterModel::ExternalManaged
+            && c.default_mount_or_prefix == "/external/{mount_id}"
     }));
 
     // 2. POST /v1/contracts/inventory/validate (valid)
@@ -175,9 +178,21 @@ async fn http_file_classes_inventory_transfer_manifest_and_mcp_tool() {
     assert!(tx_ok_body.valid);
     assert_eq!(tx_ok_body.transfer_id, "tx-integration-1");
 
-    // 5. POST /v1/contracts/transfer-manifest/validate (invalid: external_drives)
+    // 5. POST /v1/contracts/transfer-manifest/validate (external_drives allowed with valid SHA-256)
+    let mut ext_tx = valid_tx.clone();
+    ext_tx.destination_class_id = "external_drives".to_string();
+    ext_tx.destination_path = "/external/media/app.tar.zst".to_string();
+    let tx_ext = http
+        .post(format!("{base}/v1/contracts/transfer-manifest/validate"))
+        .json(&ext_tx)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tx_ext.status(), StatusCode::OK);
+
+    // 5b. POST /v1/contracts/transfer-manifest/validate (invalid: durable to filedeck_trash)
     let mut bad_tx = valid_tx;
-    bad_tx.destination_class_id = "external_drives".to_string();
+    bad_tx.destination_class_id = "filedeck_trash".to_string();
     let tx_bad = http
         .post(format!("{base}/v1/contracts/transfer-manifest/validate"))
         .json(&bad_tx)

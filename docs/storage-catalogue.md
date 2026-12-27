@@ -111,6 +111,7 @@ Container runtimes and admission policies reserve the following fixed mount path
 - `/scratch`
 - `/cache`
 - `/artefacts`
+- `/external`
 - `/run/ergon/cache`
 
 ## `reservedEnv`
@@ -139,6 +140,11 @@ The following environment variable names are reserved by the storage catalogue c
 - `ERGON_SCRATCH_RECLAIM_THRESHOLD_PCT`
 - `ERGON_SCRATCH_SOFT_QUOTA_PCT`
 - `ERGON_SCRATCH_TTL_SECONDS`
+- `FILEDECK_URL`
+- `FILEDECK_TOKEN`
+- `FILEDECK_TOKEN_FILE`
+- `AGENT_DEPOT_EXTERNAL_MOUNTS`
+- `AGENT_DEPOT_FILEDECK_URL`
 
 ## Canonical 14-Class File Lifecycle Matrix
 
@@ -159,11 +165,22 @@ The following environment variable names are reserved by the storage catalogue c
 | `mirror_lfs_quarantine` | `B` | `durable` | `/workspace` | `single_writer_locked` | `fsck_no_autodelete_reachable` | Yes | No |
 | `oci_layers` | `A` | `immutable` | `/opt` | `read_only` | `gc_with_emergency_headroom` | No | No |
 | `filedeck_trash` | `E` | `volatile` | `/scratch/trash` | `ephemeral_unmanaged` | `age_bytes_owner_dry_run_sweep` | No | No |
-| `external_drives` | `HostInfra` | `unsupported` | `unsupported://external-drives` | `unsupported` | `unsupported_by_default` | No | Yes |
+| `external_drives` | `HostInfra` | `durable` | `/external/{mount_id}` | `external_managed` | `external_owner_managed` | No | No |
 
-### `external_drives` Unsupported-by-Default Policy
+### External Partitions & Drives + Embedded FileDeck (`external-mounts-v1`)
 
-USB, Thunderbolt, removable, and external NAS drives (`external_drives`) are explicitly marked `durability: unsupported` and `writer_model: unsupported` by default. Cross-node transfer manifests that reference `external_drives` as a source or destination are rejected until an owner-approved, checksummed, quarantined import/export gateway is enabled.
+`schemaVersion`: `agent-depot.external-mounts.v1`
+`schema`: [`schemas/external-mounts-v1.schema.json`](../schemas/external-mounts-v1.schema.json)
+
+External partitions and drives outside the agent filesystem (host media drives, Plex libraries, downloads, NAS/SMB/SFTP/WebDAV/SSH-mounted partitions) are first-class supported through explicit mount allowlists under `/external/{mount_id}` and `project-access-v1` write gating:
+
+- **Supported drivers**: `filedeck_embedded` (embedded FileDeck hub or `filedeckd` REST API via `DynacomSolutions/filedeck`), `host_bind` (direct local directory/partition bind mount with canonical path confinement), `sshfs_sftp`, and `network_source`.
+- **Path confinement**: `source_path` and `container_mount_path` reject relative paths, NUL bytes, and `..` traversal segments. `container_mount_path` must equal `/external/{mount_id}` or sit underneath `/external/{mount_id}/`, and must never overlap `/workspace`, `/scratch`, `/cache`, `/artefacts`, `/opt`, `/proc`, `/sys`, `/dev`, `/etc`, or `/run`.
+- **Access gating**: `plan_for_caller` evaluates `project-access-v1` (`read` for `read_only` mounts, `edit` for `read_write` mounts) and returns the container environment (`AGENT_DEPOT_EXTERNAL_MOUNTS` and `FILEDECK_URL` when applicable).
+- **Surfaces**:
+  - HTTP: `GET /v1/external-mounts`, `POST /v1/external-mounts`, `DELETE /v1/external-mounts/{mount_id}`, `POST /v1/external-mounts/{mount_id}/plan`, `GET /v1/external-mounts/{mount_id}/ls?path=...`, `GET /v1/external-mounts/{mount_id}/stat?path=...`, and `GET /v1/external-mounts/{mount_id}/mounts`.
+  - MCP: `external_mounts_list`, `external_mount_register`, `external_mount_plan`, `external_mount_ls`, and `external_mount_stat`.
+  - CLI: `agent-depot external-mounts {list,register,plan,ls}`.
 
 ### Storage Inventory (`storage-inventory-v1`)
 
@@ -177,7 +194,7 @@ USB, Thunderbolt, removable, and external NAS drives (`external_drives`) are exp
 `schemaVersion`: `agent-depot.transfer-manifest.v1`
 `schema`: [`schemas/transfer-manifest-v1.schema.json`](../schemas/transfer-manifest-v1.schema.json)
 
-`CrossNodeTransferManifest` defines integrity-verified cross-node transfers with lowercase 64-character hex `sha256`, `size_bytes`, optional `resume_token`, `conflict_policy` (`fail`, `overwrite_if_newer`, `content_addressed_dedup`, `single_writer_revision_check`), `created_at`, and `audit_actor`. Validation rejects bad digests, unknown file classes, `external_drives` transfers, and durable or immutable sources targeting `filedeck_trash` or `/scratch/...` paths. Validate manifests via `POST /v1/contracts/transfer-manifest/validate` or `agent-depot contracts validate-transfer-manifest --file <path>`.
+`CrossNodeTransferManifest` defines integrity-verified cross-node transfers with lowercase 64-character hex `sha256`, `size_bytes`, optional `resume_token`, `conflict_policy` (`fail`, `overwrite_if_newer`, `content_addressed_dedup`, `single_writer_revision_check`), `created_at`, and `audit_actor`. Validation rejects bad digests, unknown file classes, empty node/path fields, and durable or immutable sources targeting `filedeck_trash` or `/scratch/...` paths. `external_drives` is permitted as a source or destination subject to those same integrity and lifecycle rules. Validate manifests via `POST /v1/contracts/transfer-manifest/validate` or `agent-depot contracts validate-transfer-manifest --file <path>`.
 
 ## Compatibility Contracts
 
@@ -193,6 +210,7 @@ The repository root [`compatibility.json`](../compatibility.json) declares publi
 | `compatibility-v1` | `1.0.0` | `schemas/compatibility-v1.schema.json` | `docs/storage-catalogue.md` |
 | `storage-inventory-v1` | `1.0.0` | `schemas/storage-inventory-v1.schema.json` | `docs/storage-catalogue.md` |
 | `transfer-manifest-v1` | `1.0.0` | `schemas/transfer-manifest-v1.schema.json` | `docs/storage-catalogue.md` |
+| `external-mounts-v1` | `1.0.0` | `schemas/external-mounts-v1.schema.json` | `docs/storage-catalogue.md` |
 
 Peer repositories aligned with this manifest:
 

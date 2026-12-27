@@ -26,6 +26,10 @@ use crate::bundles::{BundleEntry, BundleKind, BundleManager, BundleManifest};
 use crate::cache::{CacheStats, CargoSparseCache, EvictionReport, NpmCache, OciCache};
 use crate::domain::{IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId, SyncMode};
 use crate::error::{DepotError, Result};
+use crate::external_mounts::{
+    ExternalMountDriver, ExternalMountPlan, ExternalMountRegistry, ExternalMountSpec,
+    FileDeckClient, host_bind_list_dir, host_bind_stat_path, resolve_confined_subpath,
+};
 use crate::icons::IconStore;
 use crate::mirrors::MirrorManager;
 use crate::scratch::{
@@ -190,6 +194,54 @@ pub trait DepotClient: Send + Sync {
         &self,
         req: &ResolveScratchRequest,
     ) -> Result<EphemeralScratchContract>;
+
+    /// List registered external partition and drive mounts (`external-mounts-v1`).
+    async fn list_external_mounts(&self) -> Result<Vec<ExternalMountSpec>> {
+        Err(DepotError::Internal(
+            "external mounts not supported by this client".into(),
+        ))
+    }
+
+    /// Register or replace an external mount specification.
+    async fn register_external_mount(&self, _spec: ExternalMountSpec) -> Result<ExternalMountSpec> {
+        Err(DepotError::Internal(
+            "external mounts not supported by this client".into(),
+        ))
+    }
+
+    /// Resolve a container mount plan and evaluate `project-access-v1`.
+    async fn plan_external_mount(
+        &self,
+        _mount_id: &str,
+        _caller: &crate::project_access::ProjectAccessCaller,
+        _operation: Option<crate::project_access::ProjectAccessOperation>,
+    ) -> Result<ExternalMountPlan> {
+        Err(DepotError::Internal(
+            "external mounts not supported by this client".into(),
+        ))
+    }
+
+    /// List directory entries within a registered external mount.
+    async fn list_external_mount_dir(
+        &self,
+        _mount_id: &str,
+        _subpath: &str,
+    ) -> Result<serde_json::Value> {
+        Err(DepotError::Internal(
+            "external mounts not supported by this client".into(),
+        ))
+    }
+
+    /// Stat a path within a registered external mount.
+    async fn stat_external_mount_path(
+        &self,
+        _mount_id: &str,
+        _subpath: &str,
+    ) -> Result<serde_json::Value> {
+        Err(DepotError::Internal(
+            "external mounts not supported by this client".into(),
+        ))
+    }
 }
 
 /// In-process Rust embedding client for `agent-depot` (zero network hop).
@@ -207,6 +259,8 @@ pub struct EmbeddedDepotClient {
     artefacts: Option<ArtefactManager>,
     storage_contract: Option<StorageCatalogueContract>,
     scratch_config: crate::config::ScratchConfig,
+    external_mounts: Option<ExternalMountRegistry>,
+    filedeck: Option<FileDeckClient>,
     default_cache_max_bytes: Option<u64>,
 }
 
@@ -237,6 +291,8 @@ impl EmbeddedDepotClient {
             artefacts: None,
             storage_contract: None,
             scratch_config: crate::config::ScratchConfig::default(),
+            external_mounts: None,
+            filedeck: None,
             default_cache_max_bytes,
         }
     }
@@ -262,6 +318,18 @@ impl EmbeddedDepotClient {
     ) -> Self {
         self.storage_contract = Some(storage_contract);
         self.scratch_config = scratch_config;
+        self
+    }
+
+    /// Attach an [`ExternalMountRegistry`] and optional [`FileDeckClient`] so
+    /// external mount operations run in-process.
+    pub fn with_external_mounts(
+        mut self,
+        registry: ExternalMountRegistry,
+        filedeck: Option<FileDeckClient>,
+    ) -> Self {
+        self.external_mounts = Some(registry);
+        self.filedeck = filedeck;
         self
     }
 }
@@ -492,6 +560,106 @@ impl DepotClient for EmbeddedDepotClient {
         req: &ResolveScratchRequest,
     ) -> Result<EphemeralScratchContract> {
         resolve_scratch_contract(&self.scratch_config, req.clone())
+    }
+
+    async fn list_external_mounts(&self) -> Result<Vec<ExternalMountSpec>> {
+        let reg = self.external_mounts.as_ref().ok_or_else(|| {
+            DepotError::Internal(
+                "ExternalMountRegistry is not attached to EmbeddedDepotClient".into(),
+            )
+        })?;
+        Ok(reg.list())
+    }
+
+    async fn register_external_mount(&self, spec: ExternalMountSpec) -> Result<ExternalMountSpec> {
+        let reg = self.external_mounts.as_ref().ok_or_else(|| {
+            DepotError::Internal(
+                "ExternalMountRegistry is not attached to EmbeddedDepotClient".into(),
+            )
+        })?;
+        reg.register(spec)
+    }
+
+    async fn plan_external_mount(
+        &self,
+        mount_id: &str,
+        caller: &crate::project_access::ProjectAccessCaller,
+        operation: Option<crate::project_access::ProjectAccessOperation>,
+    ) -> Result<ExternalMountPlan> {
+        let reg = self.external_mounts.as_ref().ok_or_else(|| {
+            DepotError::Internal(
+                "ExternalMountRegistry is not attached to EmbeddedDepotClient".into(),
+            )
+        })?;
+        reg.plan_for_caller(mount_id, caller, operation)
+    }
+
+    async fn list_external_mount_dir(
+        &self,
+        mount_id: &str,
+        subpath: &str,
+    ) -> Result<serde_json::Value> {
+        let reg = self.external_mounts.as_ref().ok_or_else(|| {
+            DepotError::Internal(
+                "ExternalMountRegistry is not attached to EmbeddedDepotClient".into(),
+            )
+        })?;
+        let spec = reg.get(mount_id).ok_or_else(|| {
+            DepotError::NotFound(format!("external mount '{mount_id}' not found"))
+        })?;
+        match spec.driver {
+            ExternalMountDriver::HostBind => host_bind_list_dir(&spec.source_path, subpath).await,
+            ExternalMountDriver::FiledeckEmbedded => {
+                let target = resolve_confined_subpath(&spec.source_path, subpath)?;
+                let fd = if let Some(ref url) = spec.filedeck_url {
+                    FileDeckClient::new(url.clone(), None)
+                } else {
+                    self.filedeck.clone().ok_or_else(|| {
+                        DepotError::Config(
+                            "no FileDeck URL configured for filedeck_embedded mount".into(),
+                        )
+                    })?
+                };
+                fd.list_dir(&spec.node, &target).await
+            }
+            other => Err(DepotError::Config(format!(
+                "directory listing is not supported directly for driver {other:?}"
+            ))),
+        }
+    }
+
+    async fn stat_external_mount_path(
+        &self,
+        mount_id: &str,
+        subpath: &str,
+    ) -> Result<serde_json::Value> {
+        let reg = self.external_mounts.as_ref().ok_or_else(|| {
+            DepotError::Internal(
+                "ExternalMountRegistry is not attached to EmbeddedDepotClient".into(),
+            )
+        })?;
+        let spec = reg.get(mount_id).ok_or_else(|| {
+            DepotError::NotFound(format!("external mount '{mount_id}' not found"))
+        })?;
+        match spec.driver {
+            ExternalMountDriver::HostBind => host_bind_stat_path(&spec.source_path, subpath).await,
+            ExternalMountDriver::FiledeckEmbedded => {
+                let target = resolve_confined_subpath(&spec.source_path, subpath)?;
+                let fd = if let Some(ref url) = spec.filedeck_url {
+                    FileDeckClient::new(url.clone(), None)
+                } else {
+                    self.filedeck.clone().ok_or_else(|| {
+                        DepotError::Config(
+                            "no FileDeck URL configured for filedeck_embedded mount".into(),
+                        )
+                    })?
+                };
+                fd.stat_path(&spec.node, &target).await
+            }
+            other => Err(DepotError::Config(format!(
+                "stat is not supported directly for driver {other:?}"
+            ))),
+        }
     }
 }
 

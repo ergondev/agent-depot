@@ -71,6 +71,8 @@ pub enum FileClassWriterModel {
     MultiReaderSingleWarmer,
     /// Unmanaged ephemeral writes with no durability guarantees.
     EphemeralUnmanaged,
+    /// Managed externally via FileDeck or host bind mount with explicit allowlists.
+    ExternalManaged,
     /// Explicitly unsupported by default.
     Unsupported,
 }
@@ -260,13 +262,13 @@ pub fn canonical_file_classes() -> Vec<FileClassSpec> {
         FileClassSpec {
             id: "external_drives".to_string(),
             tier: FileClassTier::HostInfra,
-            durability: FileClassDurability::Unsupported,
-            default_mount_or_prefix: "unsupported://external-drives".to_string(),
-            writer_model: FileClassWriterModel::Unsupported,
-            retention_policy: "unsupported_by_default".to_string(),
+            durability: FileClassDurability::Durable,
+            default_mount_or_prefix: "/external/{mount_id}".to_string(),
+            writer_model: FileClassWriterModel::ExternalManaged,
+            retention_policy: "external_owner_managed".to_string(),
             backup_required: false,
-            encryption_required: true,
-            notes: "USB, Thunderbolt, removable, and external NAS drives are explicitly unsupported by default until an owner-approved checksummed, quarantined import/export gateway is enabled."
+            encryption_required: false,
+            notes: "External partitions and drives outside the agent filesystem (host media drives, Plex libraries, downloads, NAS/SMB/SFTP/WebDAV/SSH-mounted partitions) are first-class supported via embedded FileDeck (DynacomSolutions/filedeck) or host bind mounts with explicit mount allowlists and project-access-v1 write gating."
                 .to_string(),
         },
     ]
@@ -483,13 +485,6 @@ pub fn validate_transfer_manifest(manifest: &CrossNodeTransferManifest) -> Resul
         ))
     })?;
 
-    if source_class.id == "external_drives" || dest_class.id == "external_drives" {
-        return Err(DepotError::Config(
-            "external_drives transfers are unsupported by default until an approved import/export gateway is enabled"
-                .to_string(),
-        ));
-    }
-
     let source_is_durable = matches!(
         source_class.durability,
         FileClassDurability::Durable | FileClassDurability::Immutable
@@ -609,8 +604,13 @@ mod tests {
         }
 
         let ext = find_file_class("external_drives").unwrap();
-        assert_eq!(ext.durability, FileClassDurability::Unsupported);
-        assert_eq!(ext.writer_model, FileClassWriterModel::Unsupported);
+        assert_eq!(ext.tier, FileClassTier::HostInfra);
+        assert_eq!(ext.durability, FileClassDurability::Durable);
+        assert_eq!(ext.default_mount_or_prefix, "/external/{mount_id}");
+        assert_eq!(ext.writer_model, FileClassWriterModel::ExternalManaged);
+        assert_eq!(ext.retention_policy, "external_owner_managed");
+        assert!(!ext.backup_required);
+        assert!(!ext.encryption_required);
     }
 
     #[test]
@@ -643,11 +643,18 @@ mod tests {
 
         let mut ext_source = valid.clone();
         ext_source.source_class_id = "external_drives".to_string();
-        assert!(validate_transfer_manifest(&ext_source).is_err());
+        ext_source.source_path = "/external/media/movie.mkv".to_string();
+        assert!(validate_transfer_manifest(&ext_source).is_ok());
 
         let mut ext_dest = valid.clone();
         ext_dest.destination_class_id = "external_drives".to_string();
-        assert!(validate_transfer_manifest(&ext_dest).is_err());
+        ext_dest.destination_path = "/external/media/export.tar.zst".to_string();
+        assert!(validate_transfer_manifest(&ext_dest).is_ok());
+
+        let mut ext_to_trash = valid.clone();
+        ext_to_trash.source_class_id = "external_drives".to_string();
+        ext_to_trash.destination_class_id = "filedeck_trash".to_string();
+        assert!(validate_transfer_manifest(&ext_to_trash).is_err());
 
         let mut durable_to_trash = valid.clone();
         durable_to_trash.destination_class_id = "filedeck_trash".to_string();

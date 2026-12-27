@@ -154,6 +154,10 @@ async fn mcp_post_http(State(state): State<AppState>, headers: HeaderMap, body: 
     .with_contracts(
         agent_depot::canonical_storage_catalogue(state.config()),
         state.config().scratch.clone(),
+    )
+    .with_external_mounts(
+        state.external_mounts().clone(),
+        state.filedeck_client().cloned(),
     );
 
     let outcome = dispatch_mcp_request(&embedded, &principal, agent_depot::VERSION, req).await;
