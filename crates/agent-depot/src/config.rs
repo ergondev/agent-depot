@@ -12,6 +12,7 @@ use crate::cache::{
 use crate::domain::SyncMode;
 use crate::error::{DepotError, Result};
 use crate::mcp::McpConfig;
+use crate::project_access::ProjectAccessPolicy;
 use crate::scratch::{
     DEFAULT_SCRATCH_MARKER_FILENAME, DEFAULT_SCRATCH_MOUNT_PATH, DEFAULT_SCRATCH_QUOTA_BYTES,
     DEFAULT_SCRATCH_RECLAIM_THRESHOLD_PCT, DEFAULT_SCRATCH_SOFT_QUOTA_PCT,
@@ -546,6 +547,8 @@ pub struct ArtefactConfig {
     pub default_mount_root: PathBuf,
     /// Maximum allowed single artefact object size in bytes.
     pub max_object_bytes: u64,
+    /// Project-scoped automatic read+edit bucket grant and cross-project isolation policy.
+    pub project_access: ProjectAccessPolicy,
 }
 
 impl Default for ArtefactConfig {
@@ -555,6 +558,7 @@ impl Default for ArtefactConfig {
             prefix: "artefacts".to_string(),
             default_mount_root: PathBuf::from("/artefacts"),
             max_object_bytes: 512 * 1024 * 1024,
+            project_access: ProjectAccessPolicy::default(),
         }
     }
 }

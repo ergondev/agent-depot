@@ -436,6 +436,7 @@ async fn mcp_bundle_tools_enforce_acl() {
                     "depot_get_bundle_manifest".to_string(),
                 ],
                 allowed_repos: vec!["acme/demo".to_string()],
+                project_id: None,
             },
             McpTokenPolicy {
                 token: "rw-token".to_string(),
@@ -446,6 +447,7 @@ async fn mcp_bundle_tools_enforce_acl() {
                     "depot_get_bundle_manifest".to_string(),
                 ],
                 allowed_repos: vec!["acme/demo".to_string()],
+                project_id: None,
             },
         ],
         ..McpConfig::default()
