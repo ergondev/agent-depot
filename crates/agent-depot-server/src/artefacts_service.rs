@@ -2,11 +2,12 @@ use std::path::PathBuf;
 
 use agent_depot::{
     ArtefactObjectMeta, ArtefactSnapshotManifest, CreateSnapshotRequest, DepotError,
-    ResolveArtefactMountRequest,
+    ProjectAccessCaller, ProjectAccessOperation, ResolveArtefactMountRequest,
+    authenticate_mcp_request, evaluate_project_access,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -90,12 +91,49 @@ fn ensure_enabled(state: &AppState) -> Option<Response> {
     }
 }
 
+fn check_project_bearer(
+    state: &AppState,
+    headers: &HeaderMap,
+    namespace: &str,
+    operation: ProjectAccessOperation,
+) -> Option<Response> {
+    let auth = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())?;
+    let principal = authenticate_mcp_request(&state.config().mcp, Some(auth)).ok()?;
+    let pid = principal.project_id?;
+    let caller = ProjectAccessCaller {
+        principal_id: principal.name,
+        project_id: Some(pid),
+        verified: true,
+    };
+    let resource = match state
+        .config()
+        .artefacts
+        .project_access
+        .resolve_namespace_meta(namespace)
+    {
+        Ok(meta) => meta,
+        Err(err) => return Some(depot_error_to_http(err)),
+    };
+    let decision = evaluate_project_access(&caller, &resource, operation);
+    if decision.is_auto_granted() {
+        None
+    } else {
+        Some((StatusCode::FORBIDDEN, Json(decision)).into_response())
+    }
+}
+
 async fn list_objects_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(namespace): Path<String>,
     Query(query): Query<ListArtefactsQuery>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Read)
+    {
         return resp;
     }
     match state
@@ -121,6 +159,11 @@ async fn put_object_http(
     body: Bytes,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Edit)
+    {
         return resp;
     }
     let content_type = headers
@@ -152,9 +195,15 @@ async fn put_object_http(
 
 async fn get_object_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((namespace, key)): Path<(String, String)>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Read)
+    {
         return resp;
     }
     match state.artefacts().get_object(&namespace, &key).await {
@@ -176,9 +225,15 @@ async fn get_object_http(
 
 async fn head_object_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((namespace, key)): Path<(String, String)>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Read)
+    {
         return resp;
     }
     match state.artefacts().head_object(&namespace, &key).await {
@@ -197,9 +252,15 @@ async fn head_object_http(
 
 async fn delete_object_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((namespace, key)): Path<(String, String)>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Edit)
+    {
         return resp;
     }
     match state.artefacts().delete_object(&namespace, &key).await {
@@ -216,9 +277,18 @@ async fn delete_object_http(
 
 async fn create_snapshot_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CreateSnapshotRequest>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) = check_project_bearer(
+        &state,
+        &headers,
+        &req.namespace,
+        ProjectAccessOperation::Edit,
+    ) {
         return resp;
     }
     match state.artefacts().create_snapshot(req).await {
@@ -240,9 +310,15 @@ async fn create_snapshot_http(
 
 async fn list_snapshots_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(namespace): Path<String>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Read)
+    {
         return resp;
     }
     match state.artefacts().list_snapshots(&namespace).await {
@@ -259,9 +335,15 @@ async fn list_snapshots_http(
 
 async fn get_snapshot_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((namespace, snapshot_id)): Path<(String, String)>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Read)
+    {
         return resp;
     }
     match state
@@ -282,10 +364,16 @@ async fn get_snapshot_http(
 
 async fn restore_snapshot_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((namespace, snapshot_id)): Path<(String, String)>,
     Json(req): Json<RestoreSnapshotHttpRequest>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) =
+        check_project_bearer(&state, &headers, &namespace, ProjectAccessOperation::Edit)
+    {
         return resp;
     }
     match state
@@ -311,9 +399,18 @@ async fn restore_snapshot_http(
 
 async fn resolve_mount_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ResolveArtefactMountRequest>,
 ) -> Response {
     if let Some(resp) = ensure_enabled(&state) {
+        return resp;
+    }
+    if let Some(resp) = check_project_bearer(
+        &state,
+        &headers,
+        &req.namespace,
+        ProjectAccessOperation::Read,
+    ) {
         return resp;
     }
     match state.artefacts().resolve_mount(req) {

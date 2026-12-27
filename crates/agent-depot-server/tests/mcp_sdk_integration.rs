@@ -150,6 +150,7 @@ async fn mcp_stateless_transport_and_protocol_versions() {
             role: McpRole::Admin,
             allowed_tools: vec!["*".to_string()],
             allowed_repos: vec!["*".to_string()],
+            project_id: None,
         }],
         ..McpConfig::default()
     };
@@ -309,6 +310,7 @@ async fn mcp_multilayer_default_deny_acls() {
                     "depot_cache_evict".to_string(), // still denied because role=ReadOnly!
                 ],
                 allowed_repos: vec!["acme/*".to_string()],
+                project_id: None,
             },
             McpTokenPolicy {
                 token: "acme-writer".to_string(),
@@ -319,6 +321,7 @@ async fn mcp_multilayer_default_deny_acls() {
                     "depot_list_backups".to_string(),
                 ],
                 allowed_repos: vec!["acme/*".to_string()],
+                project_id: None,
             },
         ],
         ..McpConfig::default()
@@ -424,6 +427,7 @@ async fn sdk_parity_embedded_grpc_http_and_mcp() {
             role: McpRole::Admin,
             allowed_tools: vec!["*".to_string()],
             allowed_repos: vec!["*".to_string()],
+            project_id: None,
         }],
         ..McpConfig::default()
     };

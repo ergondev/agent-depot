@@ -53,6 +53,7 @@ async fn start_server(
                 role: McpRole::ReadOnly,
                 allowed_tools: vec![SCOPE_ARTEFACTS_READ.to_string()],
                 allowed_repos: vec![],
+                project_id: None,
             },
             McpTokenPolicy {
                 token: "writer-token".to_string(),
@@ -60,6 +61,7 @@ async fn start_server(
                 role: McpRole::Write,
                 allowed_tools: vec![SCOPE_ARTEFACTS_WRITE.to_string()],
                 allowed_repos: vec![],
+                project_id: None,
             },
         ],
         unauthenticated_policy: Default::default(),

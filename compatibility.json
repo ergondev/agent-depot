@@ -19,6 +19,11 @@
       "schemaPath": "schemas/artefact-snapshot.schema.json",
       "specPath": "docs/storage-catalogue.md"
     },
+    "project-access-v1": {
+      "version": "1.0.0",
+      "schemaPath": "schemas/project-access-v1.schema.json",
+      "specPath": "docs/storage-catalogue.md"
+    },
     "shared-cache-v1": {
       "version": "1.0.0",
       "schemaPath": "schemas/cache-stats.schema.json",
@@ -41,11 +46,11 @@
     },
     "agent-resource": {
       "versionRange": ">=0.1.0, <1.0.0",
-      "contracts": ["storage-mount-v1", "compatibility-v1"]
+      "contracts": ["storage-mount-v1", "project-access-v1", "compatibility-v1"]
     },
     "ergon": {
       "versionRange": ">=0.1.0, <1.0.0",
-      "contracts": ["storage-catalogue-v1", "ephemeral-scratch-v1", "compatibility-v1"]
+      "contracts": ["storage-catalogue-v1", "ephemeral-scratch-v1", "project-access-v1", "compatibility-v1"]
     }
   }
 }

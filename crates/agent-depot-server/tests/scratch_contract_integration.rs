@@ -48,6 +48,7 @@ async fn start_server(
                 role: McpRole::ReadOnly,
                 allowed_tools: vec![SCOPE_CONTRACTS_READ.to_string()],
                 allowed_repos: vec![],
+                project_id: None,
             },
             McpTokenPolicy {
                 token: "no-contracts".to_string(),
@@ -55,6 +56,7 @@ async fn start_server(
                 role: McpRole::ReadOnly,
                 allowed_tools: vec!["depot_cache_stats".to_string()],
                 allowed_repos: vec![],
+                project_id: None,
             },
         ],
         unauthenticated_policy: Default::default(),

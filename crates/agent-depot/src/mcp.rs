@@ -12,6 +12,10 @@ use subtle::ConstantTimeEq;
 use crate::artefacts::{CreateSnapshotRequest, ResolveArtefactMountRequest};
 use crate::client::{DepotClient, MirrorSyncParams};
 use crate::error::{DepotError, Result};
+use crate::project_access::{
+    PROJECT_ACCESS_SCHEMA_VERSION, ProjectAccessCaller, ProjectAccessOperation,
+    ProjectAccessPolicy, evaluate_project_access,
+};
 use crate::scratch::ResolveScratchRequest;
 use crate::worktrees::CreateWorktreeParams;
 
@@ -44,6 +48,7 @@ pub const TOOL_ARTEFACT_SNAPSHOT_RESTORE: &str = "artefact_snapshot_restore";
 pub const TOOL_ARTEFACT_MOUNT_RESOLVE: &str = "artefact_mount_resolve";
 pub const TOOL_STORAGE_CONTRACT_GET: &str = "storage_contract_get";
 pub const TOOL_SCRATCH_CONTRACT_RESOLVE: &str = "scratch_contract_resolve";
+pub const TOOL_PROJECT_BUCKET_ACCESS_CHECK: &str = "project_bucket_access_check";
 
 /// ACL scope granted for read-only artefact operations.
 pub const SCOPE_ARTEFACTS_READ: &str = "artefacts:read";
@@ -73,6 +78,7 @@ pub const ALL_MCP_TOOLS: &[&str] = &[
     TOOL_ARTEFACT_MOUNT_RESOLVE,
     TOOL_STORAGE_CONTRACT_GET,
     TOOL_SCRATCH_CONTRACT_RESOLVE,
+    TOOL_PROJECT_BUCKET_ACCESS_CHECK,
 ];
 
 /// Destructive MCP tools that require explicit `write` or `admin` role.
@@ -120,6 +126,9 @@ pub struct McpTokenPolicy {
     /// Layer 3 allowlist: repo scopes (`"org/repo"`, `"org/*"`, or `"*"`). Empty denies repo-scoped calls.
     #[serde(default)]
     pub allowed_repos: Vec<String>,
+    /// Optional verified project identifier bound to this token for `project-access-v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 impl fmt::Debug for McpTokenPolicy {
@@ -130,6 +139,7 @@ impl fmt::Debug for McpTokenPolicy {
             .field("role", &self.role)
             .field("allowed_tools", &self.allowed_tools)
             .field("allowed_repos", &self.allowed_repos)
+            .field("project_id", &self.project_id)
             .finish()
     }
 }
@@ -184,17 +194,50 @@ impl Default for McpConfig {
 }
 
 /// Authenticated and resolved principal context for a single stateless MCP request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpPrincipal {
     pub name: String,
     pub role: McpRole,
     pub allowed_tools: Vec<String>,
     pub allowed_repos: Vec<String>,
+    /// Verified project identity bound from token configuration (never self-asserted by tool arguments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 impl McpPrincipal {
+    /// Return whether this principal has an explicit artefact scope matching `op`.
+    fn has_explicit_artefact_scope(&self, op: ProjectAccessOperation) -> bool {
+        self.allowed_tools.iter().any(|pattern| {
+            pattern == "*"
+                || match op {
+                    ProjectAccessOperation::Read => {
+                        pattern == SCOPE_ARTEFACTS_READ || pattern == SCOPE_ARTEFACTS_WRITE
+                    }
+                    ProjectAccessOperation::Edit
+                    | ProjectAccessOperation::DeleteResource
+                    | ProjectAccessOperation::Admin => pattern == SCOPE_ARTEFACTS_WRITE,
+                }
+        })
+    }
+
     /// Check Layer 2 (tool-level default-deny) authorization for `tool`.
     pub fn can_call_tool(&self, tool: &str) -> bool {
+        // Any authenticated principal with a bound project_id may inspect its own
+        // project-access-v1 decisions and attempt project-scoped artefact calls
+        // (which are further enforced by evaluate_project_access in execute_tool).
+        if self.project_id.is_some()
+            && matches!(
+                tool,
+                TOOL_PROJECT_BUCKET_ACCESS_CHECK
+                    | TOOL_ARTEFACT_LIST
+                    | TOOL_ARTEFACT_MOUNT_RESOLVE
+                    | TOOL_ARTEFACT_SNAPSHOT_CREATE
+                    | TOOL_ARTEFACT_SNAPSHOT_RESTORE
+            )
+        {
+            return true;
+        }
         if self.allowed_tools.is_empty() {
             return false;
         }
@@ -214,7 +257,9 @@ impl McpPrincipal {
                 || (pattern == SCOPE_CONTRACTS_READ
                     && matches!(
                         tool,
-                        TOOL_STORAGE_CONTRACT_GET | TOOL_SCRATCH_CONTRACT_RESOLVE
+                        TOOL_STORAGE_CONTRACT_GET
+                            | TOOL_SCRATCH_CONTRACT_RESOLVE
+                            | TOOL_PROJECT_BUCKET_ACCESS_CHECK
                     ))
         });
         if !tool_allowed {
@@ -287,6 +332,7 @@ pub fn authenticate_mcp_request(
             role: config.unauthenticated_policy.role,
             allowed_tools: config.unauthenticated_policy.allowed_tools.clone(),
             allowed_repos: config.unauthenticated_policy.allowed_repos.clone(),
+            project_id: None,
         });
     }
 
@@ -321,6 +367,7 @@ pub fn authenticate_mcp_request(
                 role: entry.role,
                 allowed_tools: entry.allowed_tools.clone(),
                 allowed_repos: entry.allowed_repos.clone(),
+                project_id: entry.project_id.clone(),
             });
         }
     }
@@ -698,6 +745,23 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
+        json!({
+            "name": TOOL_PROJECT_BUCKET_ACCESS_CHECK,
+            "description": "Evaluate project-access-v1 decision for the authenticated principal against a target namespace.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["namespace"],
+                "properties": {
+                    "namespace": { "type": "string" },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["read", "edit", "delete_resource", "admin"]
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
     ]
 }
 
@@ -856,13 +920,15 @@ pub async fn dispatch_mcp_request(
                         forbidden: false,
                     }
                 }
-                Err(DepotError::Forbidden(msg)) => McpDispatchOutcome {
-                    method,
-                    tool: Some(tool),
-                    result_label: "denied",
-                    response: Some(JsonRpcResponse::err(id, rpc_code::FORBIDDEN, msg)),
-                    forbidden: true,
-                },
+                Err(DepotError::Forbidden(msg)) | Err(DepotError::Unauthorized(msg)) => {
+                    McpDispatchOutcome {
+                        method,
+                        tool: Some(tool),
+                        result_label: "denied",
+                        response: Some(JsonRpcResponse::err(id, rpc_code::FORBIDDEN, msg)),
+                        forbidden: true,
+                    }
+                }
                 Err(err) => McpDispatchOutcome {
                     method,
                     tool: Some(tool),
@@ -1059,12 +1125,14 @@ async fn execute_tool(
         }
         TOOL_ARTEFACT_LIST => {
             let namespace = req_str(&args, "namespace")?;
+            check_project_artefact_access(principal, &namespace, ProjectAccessOperation::Read)?;
             let prefix = opt_str(&args, "prefix");
             let objects = client.list_artefacts(&namespace, prefix).await?;
             Ok(json!({ "objects": objects }))
         }
         TOOL_ARTEFACT_SNAPSHOT_CREATE => {
             let namespace = req_str(&args, "namespace")?;
+            check_project_artefact_access(principal, &namespace, ProjectAccessOperation::Edit)?;
             let source_dir = PathBuf::from(req_str(&args, "source_dir")?);
             let labels = args
                 .get("labels")
@@ -1091,6 +1159,7 @@ async fn execute_tool(
         }
         TOOL_ARTEFACT_SNAPSHOT_RESTORE => {
             let namespace = req_str(&args, "namespace")?;
+            check_project_artefact_access(principal, &namespace, ProjectAccessOperation::Edit)?;
             let snapshot_id = req_str(&args, "snapshot_id")?;
             let target_dir = PathBuf::from(req_str(&args, "target_dir")?);
             let report = client
@@ -1100,6 +1169,7 @@ async fn execute_tool(
         }
         TOOL_ARTEFACT_MOUNT_RESOLVE => {
             let namespace = req_str(&args, "namespace")?;
+            check_project_artefact_access(principal, &namespace, ProjectAccessOperation::Read)?;
             let req = ResolveArtefactMountRequest {
                 namespace,
                 mount_root: opt_str(&args, "mount_root").map(PathBuf::from),
@@ -1130,8 +1200,70 @@ async fn execute_tool(
             let contract = client.resolve_scratch_contract(&req).await?;
             Ok(serde_json::to_value(contract)?)
         }
+        TOOL_PROJECT_BUCKET_ACCESS_CHECK => {
+            let namespace = req_str(&args, "namespace")?;
+            let operation = match opt_str(&args, "operation").unwrap_or("read") {
+                "read" => ProjectAccessOperation::Read,
+                "edit" => ProjectAccessOperation::Edit,
+                "delete_resource" => ProjectAccessOperation::DeleteResource,
+                "admin" => ProjectAccessOperation::Admin,
+                other => {
+                    return Err(DepotError::Mcp(format!(
+                        "invalid operation '{other}': expected read, edit, delete_resource, or admin"
+                    )));
+                }
+            };
+            let caller = ProjectAccessCaller {
+                principal_id: principal.name.clone(),
+                project_id: principal.project_id.clone(),
+                verified: principal.project_id.is_some(),
+            };
+            let resource = ProjectAccessPolicy::default().resolve_namespace_meta(&namespace)?;
+            let decision = evaluate_project_access(&caller, &resource, operation);
+            Ok(json!({
+                "schema_version": PROJECT_ACCESS_SCHEMA_VERSION,
+                "resource": resource,
+                "decision": decision,
+            }))
+        }
         other => Err(DepotError::Mcp(format!("unknown MCP tool '{other}'"))),
     }
+}
+
+fn check_project_artefact_access(
+    principal: &McpPrincipal,
+    namespace: &str,
+    operation: ProjectAccessOperation,
+) -> Result<()> {
+    let Some(ref pid) = principal.project_id else {
+        return Ok(());
+    };
+    let caller = ProjectAccessCaller {
+        principal_id: principal.name.clone(),
+        project_id: Some(pid.clone()),
+        verified: true,
+    };
+    let resource = ProjectAccessPolicy::default().resolve_namespace_meta(namespace)?;
+    let decision = evaluate_project_access(&caller, &resource, operation);
+    if decision.is_auto_granted() {
+        return Ok(());
+    }
+    if principal.role == McpRole::Admin && principal.has_explicit_artefact_scope(operation) {
+        return Ok(());
+    }
+    let reason = match decision {
+        crate::project_access::ProjectAccessDecision::RequiresApproval { reason, .. } => {
+            format!("requires_approval: {reason}")
+        }
+        crate::project_access::ProjectAccessDecision::Denied { reason } => {
+            format!("denied: {reason}")
+        }
+        crate::project_access::ProjectAccessDecision::AutoGranted { .. } => unreachable!(),
+    };
+    Err(DepotError::Unauthorized(format!(
+        "principal '{}' (project '{pid}') blocked by project-access-v1 ({reason})",
+        principal.name
+    )))
 }
 
 fn ensure_repo_allowed(principal: &McpPrincipal, org: &str, repo: &str) -> Result<()> {

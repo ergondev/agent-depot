@@ -16,6 +16,7 @@ pub mod icons;
 pub mod lfs;
 pub mod mcp;
 pub mod mirrors;
+pub mod project_access;
 pub mod s3;
 pub mod scratch;
 pub mod traits;
@@ -78,12 +79,19 @@ pub use mcp::{
     TOOL_ARTEFACT_MOUNT_RESOLVE, TOOL_ARTEFACT_SNAPSHOT_CREATE, TOOL_ARTEFACT_SNAPSHOT_RESTORE,
     TOOL_CACHE_EVICT, TOOL_CACHE_STATS, TOOL_CREATE_WORKTREE, TOOL_FINISH_WORKTREE,
     TOOL_GENERATE_BUNDLE, TOOL_GET_BUNDLE_MANIFEST, TOOL_LIST_BACKUPS, TOOL_LIST_ICONS,
-    TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES, TOOL_SCRATCH_CONTRACT_RESOLVE,
-    TOOL_STORAGE_CONTRACT_GET, TOOL_SWEEP_WORKTREES, TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP,
-    authenticate_mcp_request, dispatch_mcp_request, is_destructive_tool,
-    negotiate_protocol_version, rpc_code, tool_definitions,
+    TOOL_LIST_MIRRORS, TOOL_LIST_WORKTREES, TOOL_PROJECT_BUCKET_ACCESS_CHECK,
+    TOOL_SCRATCH_CONTRACT_RESOLVE, TOOL_STORAGE_CONTRACT_GET, TOOL_SWEEP_WORKTREES,
+    TOOL_SYNC_MIRROR, TOOL_TRIGGER_BACKUP, authenticate_mcp_request, dispatch_mcp_request,
+    is_destructive_tool, negotiate_protocol_version, rpc_code, tool_definitions,
 };
 pub use mirrors::{MirrorLayout, MirrorManager};
+pub use project_access::{
+    BucketPolicyOverride, MAX_BUCKET_NAME_LEN, MAX_PROJECT_ID_LEN, PROJECT_ACCESS_SCHEMA_VERSION,
+    PROJECT_BUCKET_PREFIX, ProjectAccessCaller, ProjectAccessDecision, ProjectAccessKind,
+    ProjectAccessOperation, ProjectAccessPolicy, ProjectResourceMeta, ProjectResourceScope,
+    ProjectResourceSensitivity, evaluate_project_access, extract_project_id_from_namespace,
+    project_bucket_slug, project_namespace, project_subnamespace, validate_project_id,
+};
 pub use s3::{
     LocalFsObjectStore, ObjectData, ObjectMetadata, ObjectStore, ObjectSummary, PutObjectOutput,
     S3ClientConfig, S3ObjectStore, SigV4Credentials, SigV4Headers, build_object_store,

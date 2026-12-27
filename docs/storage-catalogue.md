@@ -81,6 +81,21 @@ Every mount root serves a single storage class. Tiers do not overlap, nest under
   1. **Snapshot + Migrate**: materialise an immutable snapshot (optionally chained via `parent_snapshot_id`) into a namespace directory before execution, and publish a new snapshot manifest on completion or checkpoint.
   2. **Direct Start-Up Mounted Parent Access**: mount a parent snapshot read-only at start-up so large artefact trees can be referenced without copying before writing outputs to the target namespace.
 
+### Project-Scoped Bucket Access (`project-access-v1`)
+
+`schemaVersion`: `agent-depot.project-access.v1`
+`schema`: [`schemas/project-access-v1.schema.json`](../schemas/project-access-v1.schema.json)
+
+Project-owned artefact namespaces use the `projects/{project_id}` prefix (and sub-namespaces `projects/{project_id}/{subpath}`). The corresponding S3 DNS-safe bucket name follows `ergon-project-{slug}` (lowercase `[a-z0-9-]`, max 63 characters, with a deterministic short SHA-256 hex suffix when normalisation or truncation is required).
+
+Access evaluation fails closed:
+
+- **Automatic grant (`auto_granted`)**: verified callers with a server-bound `project_id` receive automatic `read` and `edit` access to `project_owned`, `standard` namespaces matching their exact `project_id` where `require_approval` is `false`.
+- **Approval gate (`requires_approval`)**: cross-project access (`projects/{other}`), non-project scopes (`shared_org`, `global_root`), `high_risk` sensitivity, `require_approval: true`, and `delete_resource` / `admin` operations always require explicit approval.
+- **Hard denial (`denied`)**: unverified callers or callers without a bound `project_id` are denied by default.
+
+HTTP evaluation is exposed at `POST /v1/contracts/project-access/evaluate`. MCP callers can inspect decisions with `project_bucket_access_check`, and project-bound Bearer tokens are enforced on `/v1/artefacts/...` and artefact MCP tools.
+
 ### Tier E: Ephemeral Scratch
 
 - Mounted at `/scratch` on node-local XFS formatted with `reflink=1,noatime,pquota`.
@@ -134,6 +149,7 @@ The repository root [`compatibility.json`](../compatibility.json) declares publi
 | `storage-catalogue-v1` | `1.0.0` | `schemas/storage-catalogue-v1.schema.json` | `docs/storage-catalogue.md` |
 | `ephemeral-scratch-v1` | `1.0.0` | `schemas/ephemeral-scratch-v1.schema.json` | `docs/ephemeral-scratch-contract.md` |
 | `artefact-store-v1` | `1.0.0` | `schemas/artefact-snapshot.schema.json` | `docs/storage-catalogue.md` |
+| `project-access-v1` | `1.0.0` | `schemas/project-access-v1.schema.json` | `docs/storage-catalogue.md` |
 | `shared-cache-v1` | `1.0.0` | `schemas/cache-stats.schema.json` | `docs/storage-catalogue.md` |
 | `compatibility-v1` | `1.0.0` | `schemas/compatibility-v1.schema.json` | `docs/storage-catalogue.md` |
 
@@ -141,5 +157,5 @@ Peer repositories aligned with this manifest:
 
 - `agent-foundry`: `compatibility-v1` (`>=0.1.0, <1.0.0`)
 - `agent-toolset`: `catalogue-v1`, `compatibility-v1` (`>=0.1.0, <1.0.0`)
-- `agent-resource`: `storage-mount-v1`, `compatibility-v1` (`>=0.1.0, <1.0.0`)
-- `ergon`: `storage-catalogue-v1`, `ephemeral-scratch-v1`, `compatibility-v1` (`>=0.1.0, <1.0.0`)
+- `agent-resource`: `storage-mount-v1`, `project-access-v1`, `compatibility-v1` (`>=0.1.0, <1.0.0`)
+- `ergon`: `storage-catalogue-v1`, `ephemeral-scratch-v1`, `project-access-v1`, `compatibility-v1` (`>=0.1.0, <1.0.0`)

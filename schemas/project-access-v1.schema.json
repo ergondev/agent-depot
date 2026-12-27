@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-depot/schemas/project-access-v1.schema.json",
+  "title": "Project-Scoped Bucket Access Contract (project-access-v1)",
+  "description": "Deterministic access evaluation contract granting verified project callers automatic read and edit access to owned standard project namespaces while enforcing strict cross-project isolation.",
+  "type": "object",
+  "required": ["schema_version", "resource", "decision"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "agent-depot.project-access.v1"
+    },
+    "resource": {
+      "$ref": "#/$defs/ProjectResourceMeta"
+    },
+    "decision": {
+      "$ref": "#/$defs/ProjectAccessDecision"
+    }
+  },
+  "$defs": {
+    "ProjectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "not": {
+        "enum": [".", ".."]
+      }
+    },
+    "ProjectAccessKind": {
+      "type": "string",
+      "enum": ["secret", "bucket"]
+    },
+    "ProjectAccessOperation": {
+      "type": "string",
+      "enum": ["read", "edit", "delete_resource", "admin"]
+    },
+    "ProjectResourceScope": {
+      "type": "string",
+      "enum": ["project_owned", "shared_org", "global_root"]
+    },
+    "ProjectResourceSensitivity": {
+      "type": "string",
+      "enum": ["standard", "high_risk"]
+    },
+    "ProjectAccessCaller": {
+      "type": "object",
+      "required": ["principal_id", "verified"],
+      "additionalProperties": false,
+      "properties": {
+        "principal_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "project_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/ProjectId" },
+            { "type": "null" }
+          ]
+        },
+        "verified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ProjectResourceMeta": {
+      "type": "object",
+      "required": ["kind", "namespace", "scope", "sensitivity"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ProjectAccessKind"
+        },
+        "namespace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner_project_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/ProjectId" },
+            { "type": "null" }
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/ProjectResourceScope"
+        },
+        "sensitivity": {
+          "$ref": "#/$defs/ProjectResourceSensitivity"
+        },
+        "require_approval": {
+          "type": "boolean",
+          "default": false
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "ProjectAccessDecision": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["decision", "reason"],
+          "additionalProperties": false,
+          "properties": {
+            "decision": { "const": "auto_granted" },
+            "reason": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["decision", "reason", "operation", "sensitivity"],
+          "additionalProperties": false,
+          "properties": {
+            "decision": { "const": "requires_approval" },
+            "reason": { "type": "string" },
+            "owner_project_id": {
+              "oneOf": [
+                { "$ref": "#/$defs/ProjectId" },
+                { "type": "null" }
+              ]
+            },
+            "operation": { "$ref": "#/$defs/ProjectAccessOperation" },
+            "sensitivity": { "$ref": "#/$defs/ProjectResourceSensitivity" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["decision", "reason"],
+          "additionalProperties": false,
+          "properties": {
+            "decision": { "const": "denied" },
+            "reason": { "type": "string" }
+          }
+        }
+      ]
+    }
+  }
+}
