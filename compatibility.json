@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agent-foundry.compatibility.v1",
   "repository": "ergondev/agent-depot",
-  "version": "0.1.0",
-  "nextVersion": "0.2.0",
+  "version": "0.2.0",
+  "nextVersion": "0.3.0",
   "contracts": {
     "storage-catalogue-v1": {
       "schemaVersion": "agent-depot.storage-catalogue.v1",
