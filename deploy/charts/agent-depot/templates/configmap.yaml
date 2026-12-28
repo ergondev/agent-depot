@@ -40,6 +40,12 @@ data:
     {{- end }}
     reconcile_interval_seconds = {{ .Values.config.sync.reconcileIntervalSeconds }}
     reconcile_jitter_seconds = {{ .Values.config.sync.reconcileJitterSeconds }}
+    bundles_enabled = {{ .Values.config.sync.bundlesEnabled }}
+    bundle_max_chain_length = {{ .Values.config.sync.bundleMaxChainLength }}
+    partial_clone = {{ .Values.config.sync.partialClone }}
+    {{- if .Values.config.sync.bundleUriBaseUrl }}
+    bundle_uri_base_url = {{ .Values.config.sync.bundleUriBaseUrl | quote }}
+    {{- end }}
 
     [observability]
     log_level = {{ .Values.config.observability.logLevel | quote }}
@@ -48,7 +54,7 @@ data:
 
     [cache]
     {{- if not (kindIs "invalid" .Values.config.cache.maxBytes) }}
-    max_bytes = {{ .Values.config.cache.maxBytes }}
+    max_bytes = {{ printf "%.0f" (float64 .Values.config.cache.maxBytes) }}
     {{- end }}
 
     [cache.cargo]
@@ -68,6 +74,21 @@ data:
     {{- end }}
     {{- end }}
 
+    [cache.sharing]
+    mode = {{ .Values.config.cache.sharing.mode | quote }}
+    trust_domain = {{ .Values.config.cache.sharing.trustDomain | quote }}
+    {{- if .Values.config.cache.sharing.peerEndpoints }}
+    peer_endpoints = [{{ range $i, $peer := .Values.config.cache.sharing.peerEndpoints }}{{ if $i }}, {{ end }}{{ $peer | quote }}{{ end }}]
+    {{- end }}
+    {{- if .Values.config.cache.sharing.hubEndpoint }}
+    hub_endpoint = {{ .Values.config.cache.sharing.hubEndpoint | quote }}
+    {{- end }}
+    object_store_prefix = {{ .Values.config.cache.sharing.objectStorePrefix | quote }}
+    read_through = {{ .Values.config.cache.sharing.readThrough }}
+    write_through = {{ .Values.config.cache.sharing.writeThrough }}
+    peer_timeout_ms = {{ .Values.config.cache.sharing.peerTimeoutMs }}
+    build_cache_allow_writes = {{ .Values.config.cache.sharing.buildCacheAllowWrites }}
+
     [object_store]
     {{- if .Values.config.objectStore.endpointUrl }}
     endpoint_url = {{ .Values.config.objectStore.endpointUrl | quote }}
@@ -84,11 +105,64 @@ data:
     enabled = {{ .Values.config.backup.enabled }}
     interval_seconds = {{ .Values.config.backup.intervalSeconds }}
     default_ref = {{ .Values.config.backup.defaultRef | quote }}
+    {{- if not (kindIs "invalid" .Values.config.backup.retentionCount) }}
+    retention_count = {{ int64 .Values.config.backup.retentionCount }}
+    {{- end }}
 
     [lfs]
     enabled = {{ .Values.config.lfs.enabled }}
     {{- if not (kindIs "invalid" .Values.config.lfs.maxObjectBytes) }}
-    max_object_bytes = {{ .Values.config.lfs.maxObjectBytes }}
+    max_object_bytes = {{ printf "%.0f" (float64 .Values.config.lfs.maxObjectBytes) }}
+    {{- end }}
+
+    [artefacts]
+    enabled = {{ .Values.config.artefacts.enabled }}
+    prefix = {{ .Values.config.artefacts.prefix | quote }}
+    default_mount_root = {{ .Values.config.artefacts.defaultMountRoot | quote }}
+    max_object_bytes = {{ printf "%.0f" (float64 .Values.config.artefacts.maxObjectBytes) }}
+    {{- range .Values.config.artefacts.projectAccess.overrides }}
+
+    [[artefacts.project_access.overrides]]
+    namespace = {{ .namespace | quote }}
+    {{- if .owner_project_id }}
+    owner_project_id = {{ .owner_project_id | quote }}
+    {{- end }}
+    scope = {{ .scope | quote }}
+    {{- if .sensitivity }}
+    sensitivity = {{ .sensitivity | quote }}
+    {{- end }}
+    {{- if hasKey . "require_approval" }}
+    require_approval = {{ .require_approval }}
+    {{- end }}
+    {{- if .labels }}
+
+    [artefacts.project_access.overrides.labels]
+    {{- range $k, $v := .labels }}
+    {{ $k | quote }} = {{ $v | quote }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+
+    [scratch]
+    mount_path = {{ .Values.config.scratch.mountPath | quote }}
+    marker_filename = {{ .Values.config.scratch.markerFilename | quote }}
+    default_quota_bytes = {{ printf "%.0f" (float64 .Values.config.scratch.defaultQuotaBytes) }}
+    reclaim_threshold_pct = {{ .Values.config.scratch.reclaimThresholdPct }}
+    soft_quota_pct = {{ .Values.config.scratch.softQuotaPct }}
+    default_ttl_seconds = {{ .Values.config.scratch.defaultTtlSeconds }}
+
+    [mcp]
+    enabled = {{ .Values.config.mcp.enabled }}
+    acl_enabled = {{ .Values.config.mcp.aclEnabled }}
+
+    [mcp.unauthenticated_policy]
+    principal = {{ .Values.config.mcp.unauthenticatedPolicy.principal | quote }}
+    role = {{ .Values.config.mcp.unauthenticatedPolicy.role | quote }}
+    {{- if .Values.config.mcp.unauthenticatedPolicy.allowedTools }}
+    allowed_tools = [{{ range $i, $t := .Values.config.mcp.unauthenticatedPolicy.allowedTools }}{{ if $i }}, {{ end }}{{ $t | quote }}{{ end }}]
+    {{- end }}
+    {{- if .Values.config.mcp.unauthenticatedPolicy.allowedRepos }}
+    allowed_repos = [{{ range $i, $r := .Values.config.mcp.unauthenticatedPolicy.allowedRepos }}{{ if $i }}, {{ end }}{{ $r | quote }}{{ end }}]
     {{- end }}
     {{- range .Values.config.forges }}
 

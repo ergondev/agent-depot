@@ -98,6 +98,61 @@ podDisruptionBudget:
   minAvailable: 1
 ```
 
+### Phase 2/3 Storage, Cache, and Sync Values
+
+The Helm chart renders the full Phase 2/3 `config.toml` surface into the release `ConfigMap`:
+
+```yaml
+config:
+  sync:
+    mode: central_node
+    hubEndpoint: http://depot-hub:9090
+    bundlesEnabled: true
+    bundleMaxChainLength: 5
+    partialClone: true
+    bundleUriBaseUrl: ""
+  cache:
+    sharing:
+      mode: hybrid # local_only | peer_pull | object_store_l2 | hybrid
+      trustDomain: default
+      peerEndpoints: []
+      hubEndpoint: ""
+      objectStorePrefix: cache
+      readThrough: true
+      writeThrough: true
+      peerTimeoutMs: 2500
+      buildCacheAllowWrites: false
+  backup:
+    enabled: false
+    intervalSeconds: 0
+    defaultRef: HEAD
+    retentionCount: null
+  artefacts:
+    enabled: true
+    prefix: artefacts
+    defaultMountRoot: /artefacts
+    maxObjectBytes: 536870912
+    projectAccess:
+      overrides: []
+  scratch:
+    mountPath: /scratch
+    markerFilename: .EPHEMERAL_SCRATCH
+    defaultQuotaBytes: 10737418240
+    reclaimThresholdPct: 75
+    softQuotaPct: 80
+    defaultTtlSeconds: 86400
+  mcp:
+    enabled: true
+    aclEnabled: true
+    unauthenticatedPolicy:
+      principal: anonymous
+      role: read_only
+      allowedTools: []
+      allowedRepos: []
+```
+
+Keep all credentials and tokens out of `values.yaml`. Supply build-cache write tokens (`AGENT_DEPOT_BUILD_CACHE_WRITE_TOKENS`), S3 credentials (`AGENT_DEPOT_S3_ACCESS_KEY_ID`, `AGENT_DEPOT_S3_SECRET_ACCESS_KEY`), and MCP tokens (`AGENT_DEPOT_MCP_TOKENS`) via `secrets.existingSecret`.
+
 ### Optional MCP Configuration
 
 ```yaml

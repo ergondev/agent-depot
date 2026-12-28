@@ -5,12 +5,17 @@ Rust event-driven mirror, pull-through cache, archive backup, Git LFS, worktree,
 ## Capabilities
 
 - **Event-driven forge integration**: GitHub and GitLab webhook ingestion (`/webhooks/github`, `/webhooks/gitlab`) with signature verification, GitHub App RS256 JWT installation tokens, org/group discovery, and a durable reconciliation queue with periodic sweeps and jitter.
-- **Bare Git mirrors and `.base` worktrees**: `git-base`-compatible bare mirror management (`/v1/mirrors`) and safe task worktree lifecycle (`/v1/worktrees`) over HTTP and gRPC.
+- **3-layer Git worktree isolation and bare mirrors**: `git-base`-compatible bare mirror management (`/v1/mirrors`) and safe task worktrees (`/v1/worktrees`) using `objects/info/alternates`, relative worktree paths, and mirror GC guards over HTTP and gRPC.
+- **Hub-to-node Git `bundle-uri` chains and partial-clone promisor sync**: Automatic bundle chain generation, compaction, and partial-clone (`--filter=blob:none`) mirror hydration (`/v1/bundles/{org}/{repo}...`).
+- **Canonical 14-class storage catalogue, inventory, and transfer manifests**: 5-tier zero-overlap mount layout, 14-class file lifecycle registry, inventory validation (`storage-inventory-v1`), and transfer manifest validation (`transfer-manifest-v1`) under `/v1/contracts/...`.
 - **Canonical icon hub**: Content-addressed org/repo icon storage (`/v1/icons`), atomic local projection for host UIs/tools, and cross-node sync in `central_hub`, `central_node`, or `peer_to_peer` topologies (`/v1/sync/icons`).
-- **Pull-through package and OCI caches**: Pluggable disk cache store with eviction (`/v1/cache/stats`, `/v1/cache/evict`), Cargo sparse registry cache (`/cache/cargo/...`), npm registry cache (`/cache/npm/...`), and OCI Distribution Spec v2 pull-through cache (`/cache/oci/v2/...`).
+- **Pull-through package, OCI, and cross-node shared build caches**: Pluggable disk cache store with eviction (`/v1/cache/stats`, `/v1/cache/evict`), Cargo sparse registry cache (`/cache/cargo/...`), npm registry cache (`/cache/npm/...`), OCI Distribution Spec v2 pull-through cache (`/cache/oci/v2/...`), and cross-node shared build cache (`/cache/build/{trust_domain}/{tool}/{digest}`) supporting peer pull-through and S3-compatible L2 object storage with trust-domain isolation.
+- **Bucket-backed stateful artefacts and project-scoped access**: Versioned artefact storage, snapshot/restore migration, and mounted parent access (`/v1/artefacts/...`), plus fail-closed project-scoped automatic read+edit bucket grants and cross-project isolation (`project-access-v1`, `/v1/contracts/project-access/evaluate`).
+- **Ephemeral scratch contract**: Tier E `/scratch` contract resolution, marker file validation, and soft/hard quota thresholds (`ephemeral-scratch-v1`, `/v1/scratch/contract/resolve`).
+- **External partitions, drives, and embedded FileDeck integration**: Registered external mount management and read-only directory/stat inspection (`external-mounts-v1`, `/external/{mount_id}`, `/v1/external-mounts/...`).
 - **S3-compatible archive backups and Git LFS**: Scheduled and on-demand git archive snapshots backed by S3-compatible object storage (SigV4) or local filesystem fallback (`/v1/backups`), plus a bucket-backed Git LFS Batch API server (`/lfs/{org}/{repo}/objects/...`).
 - **Observability and zero-downtime lifecycle**: Readiness (`/readyz`), liveness (`/healthz`), and Prometheus metrics (`/metrics`) with immediate readiness flip and graceful drain on `SIGTERM`/`SIGINT`.
-- **Stateless Streamable HTTP MCP (optional)**: Designed to expose depot operations on `POST /mcp` with multi-layer default-deny ACLs configured via external secrets.
+- **Stateless Streamable HTTP MCP**: Exposes depot, artefact, storage contract, scratch, project-access, and external-mount operations on `POST /mcp` (`/mcp/healthz`, `/mcp/readyz`) with multi-layer default-deny Bearer token ACLs.
 - **Multi-surface API**: Typed Rust library (`agent-depot` crate with `DepotHttpClient` and `DepotGrpcClient`), standalone daemon (`agent-depot-server`), gRPC (`DepotService`), and CLI (`agent-depot`).
 
 ## Quick Start
@@ -68,8 +73,10 @@ Run the public OSS hygiene gate locally before opening a pull request:
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): Crate layout, HTTP/gRPC surfaces, sync topologies, metrics, and Ergon integration.
+- [Architecture](docs/architecture.md): Crate layout, HTTP/gRPC surfaces, sync topologies, metrics, MCP, and Ergon integration.
 - [Deployment](docs/deployment.md): BuildKit container builds, Helm values, zero-downtime defaults, secrets, and migration notes.
+- [Storage Catalogue](docs/storage-catalogue.md): Canonical 5-tier mount layout, 14-class file lifecycle registry, inventory, transfer manifests, and `project-access-v1`.
+- [Ephemeral Scratch Contract](docs/ephemeral-scratch-contract.md): Tier E `/scratch` mount options, marker file schema, quota thresholds, and reclamation rules.
 
 ## License
 
