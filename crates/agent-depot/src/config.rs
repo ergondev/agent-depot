@@ -1117,4 +1117,183 @@ mod tests {
         cfg.sync.hub_endpoint = Some("http://hub.example.org:9090".to_string());
         assert!(cfg.validate().is_ok());
     }
+
+    #[test]
+    fn helm_rendered_phase2_3_config_deserializes_and_validates() {
+        let toml_src = r#"
+            [node]
+            id = "agent-depot"
+            region = "eu-central"
+
+            [server]
+            http_bind = "0.0.0.0:8080"
+            grpc_bind = "0.0.0.0:9090"
+
+            [storage]
+            data_dir = "/var/lib/agent-depot"
+            mirrors_dir = "/var/lib/agent-depot/mirrors"
+            worktrees_dir = "/var/lib/agent-depot/worktrees"
+            icons_dir = "/var/lib/agent-depot/icons"
+            cache_dir = "/var/lib/agent-depot/cache"
+
+            [sync]
+            mode = "central_node"
+            hub_endpoint = "http://hub.example.org:9090"
+            push_to_hub = true
+            peers = ["http://peer-a.example.org:9090"]
+            reconcile_interval_seconds = 300
+            reconcile_jitter_seconds = 30
+            bundles_enabled = true
+            bundle_max_chain_length = 7
+            partial_clone = true
+            bundle_uri_base_url = "https://depot.example.org/bundles"
+
+            [observability]
+            log_level = "info"
+            log_format = "json"
+            metrics_enabled = true
+
+            [cache]
+            max_bytes = 21474836480
+
+            [cache.cargo]
+            upstream_index_url = "https://index.crates.io/"
+            upstream_download_url = "https://static.crates.io/crates/{crate}/{crate}-{version}.crate"
+
+            [cache.npm]
+            upstream_registry_url = "https://registry.npmjs.org"
+
+            [cache.oci]
+            upstream_registry_url = "https://registry-1.docker.io"
+
+            [cache.oci.registry_mappings]
+            "ghcr.io" = "https://ghcr.io"
+
+            [cache.sharing]
+            mode = "hybrid"
+            trust_domain = "prod-eu"
+            peer_endpoints = ["http://peer-a.example.org:8080"]
+            hub_endpoint = "http://hub.example.org:8080"
+            object_store_prefix = "shared-cache"
+            read_through = true
+            write_through = true
+            peer_timeout_ms = 3000
+            build_cache_allow_writes = false
+
+            [object_store]
+            endpoint_url = "https://s3.example.org"
+            region = "us-east-1"
+            bucket = "agent-depot"
+            prefix = "depot/"
+            path_style = true
+
+            [backup]
+            enabled = true
+            interval_seconds = 3600
+            default_ref = "main"
+            retention_count = 14
+
+            [lfs]
+            enabled = true
+            max_object_bytes = 1073741824
+
+            [artefacts]
+            enabled = true
+            prefix = "artefacts"
+            default_mount_root = "/artefacts"
+            max_object_bytes = 536870912
+
+            [[artefacts.project_access.overrides]]
+            namespace = "projects/alpha"
+            owner_project_id = "alpha"
+            scope = "project_owned"
+            sensitivity = "high_risk"
+            require_approval = true
+
+            [artefacts.project_access.overrides.labels]
+            tier = "critical"
+
+            [scratch]
+            mount_path = "/scratch"
+            marker_filename = ".EPHEMERAL_SCRATCH"
+            default_quota_bytes = 10737418240
+            reclaim_threshold_pct = 75
+            soft_quota_pct = 80
+            default_ttl_seconds = 86400
+
+            [mcp]
+            enabled = true
+            acl_enabled = true
+
+            [mcp.unauthenticated_policy]
+            principal = "anonymous"
+            role = "read_only"
+            allowed_tools = ["depot_list_mirrors"]
+            allowed_repos = ["example-org/*"]
+        "#;
+
+        let cfg = Config::from_toml_str(toml_src).expect("rendered config.toml must parse");
+        cfg.validate().expect("rendered config.toml must validate");
+
+        // Verify round-trip field fidelity for Phase 2/3 sections.
+        assert!(cfg.sync.bundles_enabled);
+        assert_eq!(cfg.sync.bundle_max_chain_length, 7);
+        assert!(cfg.sync.partial_clone);
+        assert_eq!(
+            cfg.sync.bundle_uri_base_url.as_deref(),
+            Some("https://depot.example.org/bundles")
+        );
+
+        assert_eq!(cfg.cache.max_bytes, Some(21_474_836_480));
+        assert_eq!(cfg.cache.sharing.mode, CacheSharingMode::Hybrid);
+        assert_eq!(cfg.cache.sharing.trust_domain, "prod-eu");
+        assert_eq!(
+            cfg.cache.sharing.peer_endpoints,
+            vec!["http://peer-a.example.org:8080"]
+        );
+        assert_eq!(
+            cfg.cache.sharing.hub_endpoint.as_deref(),
+            Some("http://hub.example.org:8080")
+        );
+        assert_eq!(cfg.cache.sharing.object_store_prefix, "shared-cache");
+        assert!(cfg.cache.sharing.read_through);
+        assert!(cfg.cache.sharing.write_through);
+        assert_eq!(cfg.cache.sharing.peer_timeout_ms, 3000);
+        assert!(!cfg.cache.sharing.build_cache_allow_writes);
+
+        assert_eq!(cfg.backup.retention_count, Some(14));
+        assert_eq!(cfg.lfs.max_object_bytes, Some(1_073_741_824));
+
+        assert!(cfg.artefacts.enabled);
+        assert_eq!(cfg.artefacts.prefix, "artefacts");
+        assert_eq!(
+            cfg.artefacts.default_mount_root,
+            PathBuf::from("/artefacts")
+        );
+        assert_eq!(cfg.artefacts.max_object_bytes, 536_870_912);
+        assert_eq!(cfg.artefacts.project_access.overrides.len(), 1);
+        let ov = &cfg.artefacts.project_access.overrides[0];
+        assert_eq!(ov.namespace, "projects/alpha");
+        assert_eq!(ov.owner_project_id.as_deref(), Some("alpha"));
+        assert!(ov.require_approval);
+        assert_eq!(ov.labels.get("tier").map(String::as_str), Some("critical"));
+
+        assert_eq!(cfg.scratch.mount_path, PathBuf::from("/scratch"));
+        assert_eq!(cfg.scratch.marker_filename, ".EPHEMERAL_SCRATCH");
+        assert_eq!(cfg.scratch.default_quota_bytes, 10_737_418_240);
+        assert_eq!(cfg.scratch.reclaim_threshold_pct, 75);
+        assert_eq!(cfg.scratch.soft_quota_pct, 80);
+        assert_eq!(cfg.scratch.default_ttl_seconds, 86_400);
+
+        assert!(cfg.mcp.enabled);
+        assert!(cfg.mcp.acl_enabled);
+        assert_eq!(
+            cfg.mcp.unauthenticated_policy.allowed_tools,
+            vec!["depot_list_mirrors"]
+        );
+        assert_eq!(
+            cfg.mcp.unauthenticated_policy.allowed_repos,
+            vec!["example-org/*"]
+        );
+    }
 }

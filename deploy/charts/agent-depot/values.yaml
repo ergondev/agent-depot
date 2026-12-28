@@ -79,6 +79,10 @@ config:
     peers: []
     reconcileIntervalSeconds: 300
     reconcileJitterSeconds: 30
+    bundlesEnabled: false
+    bundleMaxChainLength: 5
+    partialClone: false
+    bundleUriBaseUrl: ""
   forges: []
   # Example forge entry:
   # - name: github
@@ -105,6 +109,17 @@ config:
     oci:
       upstreamRegistryUrl: https://registry-1.docker.io
       registryMappings: {}
+    sharing:
+      mode: local_only
+      trustDomain: default
+      peerEndpoints: []
+      hubEndpoint: ""
+      objectStorePrefix: cache
+      readThrough: true
+      writeThrough: true
+      peerTimeoutMs: 2500
+      buildCacheAllowWrites: false
+      # Write tokens must be supplied via AGENT_DEPOT_BUILD_CACHE_WRITE_TOKENS in secrets.env.
   objectStore:
     endpointUrl: ""
     region: us-east-1
@@ -116,9 +131,40 @@ config:
     enabled: false
     intervalSeconds: 0
     defaultRef: HEAD
+    retentionCount: null
   lfs:
     enabled: true
     maxObjectBytes: null
+  artefacts:
+    enabled: true
+    prefix: artefacts
+    defaultMountRoot: /artefacts
+    maxObjectBytes: 536870912
+    projectAccess:
+      overrides: []
+      # Example override entry:
+      # - namespace: projects/example
+      #   owner_project_id: example
+      #   scope: project_owned
+      #   sensitivity: standard
+      #   require_approval: false
+      #   labels: {}
+  scratch:
+    mountPath: /scratch
+    markerFilename: .EPHEMERAL_SCRATCH
+    defaultQuotaBytes: 10737418240
+    reclaimThresholdPct: 75
+    softQuotaPct: 80
+    defaultTtlSeconds: 86400
+  mcp:
+    enabled: true
+    aclEnabled: true
+    # Bearer token policies must be supplied via secrets.env / external config, never hardcoded here.
+    unauthenticatedPolicy:
+      principal: anonymous
+      role: read_only
+      allowedTools: []
+      allowedRepos: []
 
 # Optional stateless Streamable HTTP MCP endpoint configuration (POST /mcp).
 # Credentials and ACL tokens must be supplied via existingSecret below.
