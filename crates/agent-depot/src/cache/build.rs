@@ -198,21 +198,22 @@ impl SharedBuildCache {
         }
 
         // Tier 2a: Peer pull-through (when enabled and not suppressed for loop prevention).
-        if allow_peer_pull && self.config.mode.uses_peers() {
-            if let Some(fetched) = self.fetch_from_peers(domain, tool, digest).await {
-                if self.config.read_through {
-                    let _ = self
-                        .store
-                        .put(&ns, &key, fetched.content_type.as_deref(), &fetched.bytes)
-                        .await;
-                    let _ = self.store.evict_lru(self.max_bytes).await;
-                }
-                self.counters.hits_l2_peer.fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .rx_bytes
-                    .fetch_add(fetched.bytes.len() as u64, Ordering::Relaxed);
-                return Ok(Some(fetched));
+        if allow_peer_pull
+            && self.config.mode.uses_peers()
+            && let Some(fetched) = self.fetch_from_peers(domain, tool, digest).await
+        {
+            if self.config.read_through {
+                let _ = self
+                    .store
+                    .put(&ns, &key, fetched.content_type.as_deref(), &fetched.bytes)
+                    .await;
+                let _ = self.store.evict_lru(self.max_bytes).await;
             }
+            self.counters.hits_l2_peer.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .rx_bytes
+                .fetch_add(fetched.bytes.len() as u64, Ordering::Relaxed);
+            return Ok(Some(fetched));
         }
 
         // Tier 2b: Shared L2 ObjectStore.

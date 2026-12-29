@@ -18,6 +18,10 @@ use crate::scratch::{
     DEFAULT_SCRATCH_RECLAIM_THRESHOLD_PCT, DEFAULT_SCRATCH_SOFT_QUOTA_PCT,
     DEFAULT_SCRATCH_TTL_SECONDS, validate_marker_filename, validate_scratch_thresholds,
 };
+use crate::scratch_reclaim::{
+    DEFAULT_SCRATCH_RECLAIM_ENABLED, DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS, threshold_bytes,
+    validate_scratch_reclaim_path,
+};
 
 /// Top-level `agent-depot` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -579,6 +583,10 @@ pub struct ScratchConfig {
     pub soft_quota_pct: u8,
     /// Default TTL in seconds for unreferenced scratch entries.
     pub default_ttl_seconds: u64,
+    /// Whether the background scratch TTL & quota reclamation daemon is enabled.
+    pub reclaim_enabled: bool,
+    /// Interval in seconds between background scratch reclamation sweeps (`0` disables periodic sweeps).
+    pub reclaim_interval_seconds: u64,
 }
 
 impl Default for ScratchConfig {
@@ -590,6 +598,8 @@ impl Default for ScratchConfig {
             reclaim_threshold_pct: DEFAULT_SCRATCH_RECLAIM_THRESHOLD_PCT,
             soft_quota_pct: DEFAULT_SCRATCH_SOFT_QUOTA_PCT,
             default_ttl_seconds: DEFAULT_SCRATCH_TTL_SECONDS,
+            reclaim_enabled: DEFAULT_SCRATCH_RECLAIM_ENABLED,
+            reclaim_interval_seconds: DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS,
         }
     }
 }
@@ -991,6 +1001,31 @@ impl Config {
                 DepotError::Config(format!("invalid ERGON_SCRATCH_TTL_SECONDS '{ttl}': {e}"))
             })?;
         }
+        if let Some(enabled) = get_var("ERGON_SCRATCH_RECLAIM_ENABLED")
+            .or_else(|| get_var("AGENT_SCRATCH_RECLAIM_ENABLED"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.reclaim_enabled = match enabled.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                other => {
+                    return Err(DepotError::Config(format!(
+                        "invalid ERGON_SCRATCH_RECLAIM_ENABLED '{other}'; expected bool"
+                    )));
+                }
+            };
+        }
+        if let Some(interval) = get_var("ERGON_SCRATCH_RECLAIM_INTERVAL_SECONDS")
+            .or_else(|| get_var("AGENT_SCRATCH_RECLAIM_INTERVAL_SECONDS"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.scratch.reclaim_interval_seconds =
+                interval.trim().parse::<u64>().map_err(|e| {
+                    DepotError::Config(format!(
+                        "invalid ERGON_SCRATCH_RECLAIM_INTERVAL_SECONDS '{interval}': {e}"
+                    ))
+                })?;
+        }
         Ok(())
     }
 
@@ -1023,6 +1058,29 @@ impl Config {
         .map_err(|e| DepotError::Config(e.to_string()))?;
         validate_marker_filename(&self.scratch.marker_filename)
             .map_err(|e| DepotError::Config(e.to_string()))?;
+        if self.scratch.reclaim_enabled {
+            validate_scratch_reclaim_path(
+                &self.scratch.mount_path,
+                &[
+                    &self.storage.data_dir,
+                    &self.storage.mirrors_dir,
+                    &self.storage.worktrees_dir,
+                    &self.storage.icons_dir,
+                    &self.storage.cache_dir,
+                ],
+            )?;
+            if self.scratch.default_quota_bytes > 0
+                && threshold_bytes(
+                    self.scratch.default_quota_bytes,
+                    self.scratch.reclaim_threshold_pct,
+                ) == 0
+            {
+                return Err(DepotError::Config(
+                    "scratch reclaim threshold resolves to 0 bytes; increase default_quota_bytes or reclaim_threshold_pct"
+                        .to_string(),
+                ));
+            }
+        }
         for forge in &self.forges {
             if forge.name.trim().is_empty() {
                 return Err(DepotError::Config(

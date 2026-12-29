@@ -1,6 +1,6 @@
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
-    Registry, TextEncoder,
+    Encoder, Gauge, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+    Opts, Registry, TextEncoder,
 };
 
 /// Prometheus / VictoriaMetrics metrics registry for an `agent-depot` node.
@@ -37,6 +37,13 @@ pub struct Metrics {
     artefact_ops_total: IntCounterVec,
     artefact_bytes_total: IntCounterVec,
     artefact_snapshots_total: IntCounterVec,
+    scratch_used_bytes: IntGauge,
+    scratch_quota_bytes: IntGauge,
+    scratch_usage_ratio: Gauge,
+    scratch_soft_quota_exceeded: IntGauge,
+    scratch_reclaim_runs_total: IntCounterVec,
+    scratch_evicted_entries_total: IntCounterVec,
+    scratch_evicted_bytes_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -290,6 +297,57 @@ impl Metrics {
         )?;
         registry.register(Box::new(artefact_snapshots_total.clone()))?;
 
+        let scratch_used_bytes = IntGauge::new(
+            "agent_depot_scratch_used_bytes",
+            "Current total bytes stored under the ephemeral scratch mount path",
+        )?;
+        registry.register(Box::new(scratch_used_bytes.clone()))?;
+
+        let scratch_quota_bytes = IntGauge::new(
+            "agent_depot_scratch_quota_bytes",
+            "Configured hard quota in bytes for the ephemeral scratch mount path",
+        )?;
+        registry.register(Box::new(scratch_quota_bytes.clone()))?;
+
+        let scratch_usage_ratio = Gauge::new(
+            "agent_depot_scratch_usage_ratio",
+            "Current scratch usage ratio (used_bytes / quota_bytes)",
+        )?;
+        registry.register(Box::new(scratch_usage_ratio.clone()))?;
+
+        let scratch_soft_quota_exceeded = IntGauge::new(
+            "agent_depot_scratch_soft_quota_exceeded",
+            "Whether scratch usage is at or above the soft quota percentage (1 = exceeded, 0 = ok)",
+        )?;
+        registry.register(Box::new(scratch_soft_quota_exceeded.clone()))?;
+
+        let scratch_reclaim_runs_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_scratch_reclaim_runs_total",
+                "Total number of scratch reclamation passes by trigger and result",
+            ),
+            &["trigger", "result"],
+        )?;
+        registry.register(Box::new(scratch_reclaim_runs_total.clone()))?;
+
+        let scratch_evicted_entries_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_scratch_evicted_entries_total",
+                "Total number of scratch entries evicted by reason (ttl or quota)",
+            ),
+            &["reason"],
+        )?;
+        registry.register(Box::new(scratch_evicted_entries_total.clone()))?;
+
+        let scratch_evicted_bytes_total = IntCounterVec::new(
+            Opts::new(
+                "agent_depot_scratch_evicted_bytes_total",
+                "Total bytes reclaimed from scratch by reason (ttl or quota)",
+            ),
+            &["reason"],
+        )?;
+        registry.register(Box::new(scratch_evicted_bytes_total.clone()))?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -321,6 +379,13 @@ impl Metrics {
             artefact_ops_total,
             artefact_bytes_total,
             artefact_snapshots_total,
+            scratch_used_bytes,
+            scratch_quota_bytes,
+            scratch_usage_ratio,
+            scratch_soft_quota_exceeded,
+            scratch_reclaim_runs_total,
+            scratch_evicted_entries_total,
+            scratch_evicted_bytes_total,
         })
     }
 
@@ -503,6 +568,44 @@ impl Metrics {
     /// Increment the artefact snapshot operation counter.
     pub fn record_artefact_snapshot(&self, op: &str) {
         self.artefact_snapshots_total.with_label_values(&[op]).inc();
+    }
+
+    /// Update scratch usage, quota, ratio, and soft-quota warning gauges.
+    pub fn set_scratch_usage(
+        &self,
+        used_bytes: u64,
+        quota_bytes: u64,
+        usage_ratio: f64,
+        soft_quota_exceeded: bool,
+    ) {
+        self.scratch_used_bytes
+            .set(i64::try_from(used_bytes).unwrap_or(i64::MAX));
+        self.scratch_quota_bytes
+            .set(i64::try_from(quota_bytes).unwrap_or(i64::MAX));
+        self.scratch_usage_ratio.set(usage_ratio);
+        self.scratch_soft_quota_exceeded
+            .set(i64::from(soft_quota_exceeded));
+    }
+
+    /// Increment the scratch reclamation pass counter.
+    pub fn record_scratch_reclaim_run(&self, trigger: &str, result: &str) {
+        self.scratch_reclaim_runs_total
+            .with_label_values(&[trigger, result])
+            .inc();
+    }
+
+    /// Record scratch entries and bytes evicted for `reason` (`ttl` or `quota`).
+    pub fn record_scratch_eviction(&self, reason: &str, entries: u64, bytes: u64) {
+        if entries > 0 {
+            self.scratch_evicted_entries_total
+                .with_label_values(&[reason])
+                .inc_by(entries);
+        }
+        if bytes > 0 {
+            self.scratch_evicted_bytes_total
+                .with_label_values(&[reason])
+                .inc_by(bytes);
+        }
     }
     /// Encode all registered metrics in Prometheus text exposition format.
     pub fn render_text(&self) -> Result<String, prometheus::Error> {
