@@ -3,7 +3,7 @@
 # Multi-arch BuildKit Dockerfile for agent-depot.
 # Supports linux/amd64 and linux/arm64 via native BuildKit builders or cross-compilation.
 
-ARG RUST_IMAGE=rust:1.85-bookworm
+ARG RUST_IMAGE=rust:1.88-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 FROM ${RUST_IMAGE} AS builder
