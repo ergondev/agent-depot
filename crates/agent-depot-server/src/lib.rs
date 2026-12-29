@@ -222,6 +222,7 @@ impl DepotServer {
 
         let scratch_reclaimer = ScratchReclaimScheduler::new(
             state.config().scratch.clone(),
+            Some(state.config().storage.data_dir.join("locks")),
             state.metrics().clone(),
             state.last_scratch_reclaim_handle(),
             state.scratch_reclaim_lock(),

@@ -1,13 +1,14 @@
 //! Background Tokio TTL & quota high-watermark reclamation daemon and HTTP
 //! status/manual-trigger endpoints for `/scratch`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use agent_depot::{
     McpRole, ScratchConfig, ScratchReclaimReport, extract_bearer_token,
-    reclaim_scratch_with_options,
+    reclaim_scratch_with_lock_dir,
 };
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -141,8 +142,9 @@ async fn trigger_scratch_reclaim_http(
     };
 
     let cfg = state.config().scratch.clone();
+    let lock_dir = state.config().storage.data_dir.join("locks");
     let metrics = state.metrics().clone();
-    match run_reclaim_blocking(cfg, metrics, "manual", None).await {
+    match run_reclaim_blocking(cfg, Some(lock_dir), metrics, "manual", None).await {
         Ok(report) => {
             state.set_last_scratch_reclaim_report(report.clone()).await;
             (StatusCode::OK, Json(report)).into_response()
@@ -161,6 +163,7 @@ async fn trigger_scratch_reclaim_http(
 /// sweeps on `config.mount_path` until `shutdown_rx` becomes `true`.
 pub struct ScratchReclaimScheduler {
     config: ScratchConfig,
+    lock_dir: Option<PathBuf>,
     metrics: Metrics,
     last_report: Arc<RwLock<Option<ScratchReclaimReport>>>,
     single_flight: Arc<Mutex<()>>,
@@ -170,12 +173,14 @@ impl ScratchReclaimScheduler {
     /// Construct a new [`ScratchReclaimScheduler`].
     pub fn new(
         config: ScratchConfig,
+        lock_dir: Option<PathBuf>,
         metrics: Metrics,
         last_report: Arc<RwLock<Option<ScratchReclaimReport>>>,
         single_flight: Arc<Mutex<()>>,
     ) -> Self {
         Self {
             config,
+            lock_dir,
             metrics,
             last_report,
             single_flight,
@@ -257,6 +262,7 @@ impl ScratchReclaimScheduler {
 
         let sweep_fut = run_reclaim_blocking(
             self.config.clone(),
+            self.lock_dir.clone(),
             self.metrics.clone(),
             "scheduled",
             Some(cancel.clone()),
@@ -290,17 +296,19 @@ impl ScratchReclaimScheduler {
 
 async fn run_reclaim_blocking(
     config: ScratchConfig,
+    lock_dir: Option<PathBuf>,
     metrics: Metrics,
     trigger: &'static str,
     cancel: Option<Arc<AtomicBool>>,
 ) -> agent_depot::Result<ScratchReclaimReport> {
     let mount_path = config.mount_path.display().to_string();
     let res = tokio::task::spawn_blocking(move || {
-        reclaim_scratch_with_options(
+        reclaim_scratch_with_lock_dir(
             &config,
             SystemTime::now(),
             agent_depot::DEFAULT_MAX_TRACKED_ENTRIES,
             cancel.as_deref(),
+            lock_dir.as_deref(),
         )
     })
     .await
