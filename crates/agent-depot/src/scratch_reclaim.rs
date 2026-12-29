@@ -18,12 +18,17 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::ffi::{CStr, CString, OsStr};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
@@ -146,52 +151,54 @@ struct ScratchEntry {
     id: FileIdentity,
 }
 
-/// RAII guard for the advisory cross-process lock file inside `mount_path`.
+/// RAII guard for an advisory non-blocking `flock(LOCK_EX | LOCK_NB)` on the scratch
+/// root directory file descriptor.
+///
+/// Using `flock` on the directory FD avoids creating any lock file inside `/scratch`:
+/// - Works even when the filesystem or project quota is 100% full (`EDQUOT`/`ENOSPC`).
+/// - Cannot be blocked by an unprivileged user creating a file or symlink named after the lock.
+/// - Released automatically by the kernel on process exit or crash (no stale timeout).
+#[cfg(unix)]
 struct RootLockGuard {
-    path: PathBuf,
+    _dir_fd: OwnedFd,
 }
 
+#[cfg(unix)]
 impl RootLockGuard {
-    fn try_acquire(root: &Path, now: SystemTime) -> Option<Self> {
-        let lock_path = root.join(RECLAIM_LOCK_FILENAME);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let _ = writeln!(file, "pid={}", std::process::id());
-                Some(Self { path: lock_path })
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Only clear lock file if it is clearly stale.
-                if let Ok(meta) = fs::symlink_metadata(&lock_path)
-                    && !meta.file_type().is_symlink()
-                {
-                    let age = meta
-                        .modified()
-                        .ok()
-                        .and_then(|m| now.duration_since(m).ok())
-                        .unwrap_or(Duration::ZERO);
-                    if age >= Duration::from_secs(RECLAIM_LOCK_STALE_SECONDS) {
-                        let _ = fs::remove_file(&lock_path);
-                        if let Ok(mut file) = OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&lock_path)
-                        {
-                            let _ = writeln!(file, "pid={}", std::process::id());
-                            return Some(Self { path: lock_path });
-                        }
-                    }
-                }
-                None
-            }
-            Err(_) => None,
+    fn try_acquire(root_fd: &OwnedFd) -> Option<Self> {
+        // Open a fresh open file description (never dup/F_DUPFD) so each caller gets an
+        // independent flock handle that conflicts with other concurrent holders.
+        let lock_fd = open_dir_nofollow_at(root_fd, c".").ok()?;
+        let rc = unsafe { libc::flock(lock_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Some(Self { _dir_fd: lock_fd })
+        } else {
+            None
         }
     }
 }
 
+#[cfg(not(unix))]
+struct RootLockGuard {
+    path: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl RootLockGuard {
+    fn try_acquire(root: &Path, _now: SystemTime) -> Option<Self> {
+        use std::io::Write;
+        let lock_path = root.join(RECLAIM_LOCK_FILENAME);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .ok()?;
+        let _ = writeln!(file, "pid={}", std::process::id());
+        Some(Self { path: lock_path })
+    }
+}
+
+#[cfg(not(unix))]
 impl Drop for RootLockGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -317,7 +324,25 @@ pub fn reclaim_scratch_with_options(
         Err(err) => return Err(err.into()),
     }
 
-    // Cross-process lock so overlapping pods on a shared volume never race.
+    // Open the scratch root directory without following symlinks and acquire an advisory flock.
+    #[cfg(unix)]
+    let root_fd = match open_dir_nofollow_path(root) {
+        Ok(fd) => fd,
+        Err(err) => {
+            report.skipped = true;
+            report.skip_reason = Some(format!("open_root_failed: {err}"));
+            return Ok(report);
+        }
+    };
+
+    #[cfg(unix)]
+    let Some(_lock_guard) = RootLockGuard::try_acquire(&root_fd) else {
+        report.skipped = true;
+        report.skip_reason = Some("locked".to_string());
+        return Ok(report);
+    };
+
+    #[cfg(not(unix))]
     let Some(_lock_guard) = RootLockGuard::try_acquire(root, now) else {
         report.skipped = true;
         report.skip_reason = Some("locked".to_string());
@@ -473,7 +498,7 @@ pub fn reclaim_scratch_with_options(
             .map(|cutoff| entry.last_activity < cutoff)
             .unwrap_or(false);
         if expired {
-            match remove_entry_atomically(root, &entry, cancel) {
+            match remove_entry_atomically(root, &entry, now, cancel) {
                 Ok(RemoveOutcome::Removed) | Ok(RemoveOutcome::AlreadyGone) => {
                     used_bytes = used_bytes.saturating_sub(entry.size_bytes);
                     report.evicted_ttl_entries += 1;
@@ -513,7 +538,7 @@ pub fn reclaim_scratch_with_options(
             if is_cancelled(cancel) || used_bytes < reclaim_threshold_bytes {
                 break;
             }
-            match remove_entry_atomically(root, &entry, cancel) {
+            match remove_entry_atomically(root, &entry, now, cancel) {
                 Ok(RemoveOutcome::Removed) | Ok(RemoveOutcome::AlreadyGone) => {
                     used_bytes = used_bytes.saturating_sub(entry.size_bytes);
                     report.evicted_quota_entries += 1;
@@ -615,8 +640,197 @@ fn entry_activity_time(meta: &fs::Metadata, now: SystemTime) -> SystemTime {
     std::cmp::min(ts, now)
 }
 
-/// Recursively measure allocated bytes and latest activity without following symlinks.
-/// Uses an explicit stack so deeply nested directories cannot overflow the call stack.
+#[cfg(unix)]
+fn path_to_cstring(path: &Path) -> std::io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in path"))
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow_path(path: &Path) -> std::io::Result<OwnedFd> {
+    let cpath = path_to_cstring(path)?;
+    let raw = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow_at(parent: &OwnedFd, name: &CStr) -> std::io::Result<OwnedFd> {
+    let raw = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow(parent: &OwnedFd, name: &CStr) -> std::io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(st)
+    }
+}
+
+#[cfg(unix)]
+fn unlinkat_entry(parent: &OwnedFd, name: &CStr, is_dir: bool) -> std::io::Result<()> {
+    let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
+    let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Read all child entry names (excluding `.` and `..`) from `dir_fd` using a fresh
+/// open file description at offset 0 so parent handles are never invalidated or shared.
+#[cfg(unix)]
+fn read_dir_names_at(dir_fd: &OwnedFd) -> std::io::Result<Vec<CString>> {
+    let dot = c".";
+    let iter_fd = open_dir_nofollow_at(dir_fd, dot)?;
+    let raw_fd = iter_fd.as_raw_fd();
+    let dirp = unsafe { libc::fdopendir(raw_fd) };
+    if dirp.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `fdopendir` now owns `raw_fd`; `closedir` will close it.
+    std::mem::forget(iter_fd);
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let _guard = DirGuard(dirp);
+
+    let mut names = Vec::new();
+    loop {
+        // Clear errno before readdir to distinguish EOF from error.
+        let errno_ptr = unsafe { libc::__errno_location() };
+        unsafe { *errno_ptr = 0 };
+        let dent = unsafe { libc::readdir(dirp) };
+        if dent.is_null() {
+            let err = unsafe { *errno_ptr };
+            if err != 0 {
+                return Err(std::io::Error::from_raw_os_error(err));
+            }
+            break;
+        }
+        let name_cstr = unsafe { CStr::from_ptr((*dent).d_name.as_ptr()) };
+        let bytes = name_cstr.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(name_cstr.to_owned());
+    }
+    Ok(names)
+}
+
+#[cfg(unix)]
+fn stat_disk_bytes(
+    st: &libc::stat,
+    seen_inodes: &mut HashSet<(u64, u64)>,
+    max_inodes: usize,
+) -> u64 {
+    if st.st_nlink > 1 {
+        let key = (st.st_dev, st.st_ino);
+        if seen_inodes.len() < max_inodes && !seen_inodes.insert(key) {
+            return 0;
+        }
+    }
+    (st.st_blocks.max(0) as u64).saturating_mul(512)
+}
+
+#[cfg(unix)]
+fn stat_activity_time(st: &libc::stat, now: SystemTime) -> SystemTime {
+    let to_sys = |secs: i64, nsec: i64| -> SystemTime {
+        if secs >= 0 {
+            UNIX_EPOCH
+                .checked_add(Duration::new(secs as u64, nsec.max(0) as u32))
+                .unwrap_or(UNIX_EPOCH)
+        } else {
+            UNIX_EPOCH
+        }
+    };
+    let mtime = to_sys(st.st_mtime, st.st_mtime_nsec);
+    let ctime = to_sys(st.st_ctime, st.st_ctime_nsec);
+    std::cmp::min(std::cmp::max(mtime, ctime), now)
+}
+
+/// Measure allocated bytes and latest activity without following symlinks.
+/// On Unix, uses `openat(O_DIRECTORY | O_NOFOLLOW)` + `fstatat(AT_SYMLINK_NOFOLLOW)`
+/// so trees deeper than `PATH_MAX` are measured accurately and symlinks cannot escape.
+#[cfg(unix)]
+fn measure_dir_no_follow(
+    dir: &Path,
+    initial_activity: SystemTime,
+    now: SystemTime,
+    seen_inodes: &mut HashSet<(u64, u64)>,
+    max_inodes: usize,
+) -> (u64, SystemTime) {
+    let Ok(root_fd) = open_dir_nofollow_path(dir) else {
+        return (0, initial_activity);
+    };
+    let mut total_bytes: u64 = 0;
+    let mut newest_activity = initial_activity;
+    let mut stack = vec![root_fd];
+
+    while let Some(dir_fd) = stack.pop() {
+        let Ok(names) = read_dir_names_at(&dir_fd) else {
+            continue;
+        };
+        for name in names {
+            let Ok(st) = fstatat_nofollow(&dir_fd, &name) else {
+                continue;
+            };
+            let activity = stat_activity_time(&st, now);
+            if activity > newest_activity {
+                newest_activity = activity;
+            }
+            let file_type = st.st_mode & libc::S_IFMT;
+            if file_type == libc::S_IFDIR {
+                if let Ok(child_fd) = open_dir_nofollow_at(&dir_fd, &name) {
+                    stack.push(child_fd);
+                }
+            } else {
+                total_bytes =
+                    total_bytes.saturating_add(stat_disk_bytes(&st, seen_inodes, max_inodes));
+            }
+        }
+    }
+
+    (total_bytes, newest_activity)
+}
+
+#[cfg(not(unix))]
 fn measure_dir_no_follow(
     dir: &Path,
     initial_activity: SystemTime,
@@ -642,10 +856,7 @@ fn measure_dir_no_follow(
                 newest_activity = activity;
             }
             let ft = meta.file_type();
-            if ft.is_symlink() {
-                total_bytes =
-                    total_bytes.saturating_add(entry_disk_bytes(&meta, seen_inodes, max_inodes));
-            } else if ft.is_dir() {
+            if ft.is_dir() && !ft.is_symlink() {
                 stack.push(path);
             } else {
                 total_bytes =
@@ -657,12 +868,14 @@ fn measure_dir_no_follow(
     (total_bytes, newest_activity)
 }
 
-/// Recheck `(dev, ino)` before removal, then atomically rename directories to a hidden
-/// staging path and delete them iteratively (never recursively, never following symlinks).
+/// Recheck `(dev, ino)` and last-activity timestamp before removal (preventing TOCTOU
+/// deletion of replaced or freshly touched data), then atomically rename directories to
+/// a hidden staging path and delete them via fd-relative `openat`/`unlinkat` calls.
 /// On partial removal failure, attempts to roll the staging rename back to its original path.
 fn remove_entry_atomically(
     root: &Path,
     entry: &ScratchEntry,
+    now: SystemTime,
     cancel: Option<&AtomicBool>,
 ) -> std::io::Result<RemoveOutcome> {
     let current_meta = match fs::symlink_metadata(&entry.path) {
@@ -674,6 +887,11 @@ fn remove_entry_atomically(
     };
 
     if FileIdentity::from_metadata(&current_meta) != entry.id {
+        return Ok(RemoveOutcome::Replaced);
+    }
+
+    // N7: skip deletion if the entry was modified/touched after the initial scan.
+    if entry_activity_time(&current_meta, now) > entry.last_activity {
         return Ok(RemoveOutcome::Replaced);
     }
 
@@ -723,8 +941,132 @@ fn remove_staged_path_iterative(path: &Path, cancel: Option<&AtomicBool>) -> std
     }
 }
 
-/// Iteratively remove a directory tree without recursion and without following symlinks.
-/// Safe against deeply nested directories that would stack-overflow `fs::remove_dir_all`.
+/// Iteratively remove a directory tree using directory file descriptors on Unix
+/// (`openat` with `O_DIRECTORY | O_NOFOLLOW`, `fstatat` with `AT_SYMLINK_NOFOLLOW`,
+/// and `unlinkat`). Immune to symlink-swap TOCTOU races, stack overflow, and `PATH_MAX`.
+#[cfg(unix)]
+fn remove_dir_iterative_no_follow(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<()> {
+    let parent_path = root.parent().unwrap_or_else(|| Path::new("/"));
+    let root_name_os = root
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("."))
+        .as_bytes();
+    let root_name = CString::new(root_name_os)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
+
+    let parent_fd = open_dir_nofollow_path(parent_path)?;
+    let root_fd = match open_dir_nofollow_at(&parent_fd, &root_name) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    // Stack items: (dir_fd, name_in_parent, visited). Parent FD is either the item
+    // immediately below this node on the stack (when visited == true) or `parent_fd`.
+    struct DirNode {
+        fd: OwnedFd,
+        name_in_parent: CString,
+        visited: bool,
+    }
+
+    let mut nodes: Vec<DirNode> = vec![DirNode {
+        fd: root_fd,
+        name_in_parent: root_name,
+        visited: false,
+    }];
+    let mut first_err: Option<std::io::Error> = None;
+
+    while let Some(mut node) = nodes.pop() {
+        if is_cancelled(cancel) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "scratch reclaim cancelled",
+            ));
+        }
+
+        if node.visited {
+            let parent_fd_ref = nodes.last().map(|p| &p.fd).unwrap_or(&parent_fd);
+            // Drop node.fd before unlinkat? No, POSIX unlinkat works while open, dropping cleanly after.
+            let res = unlinkat_entry(parent_fd_ref, &node.name_in_parent, true);
+            drop(node.fd);
+            if let Err(err) = res
+                && err.kind() != std::io::ErrorKind::NotFound
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            continue;
+        }
+
+        let names = match read_dir_names_at(&node.fd) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+        };
+
+        let mut subdirs: Vec<DirNode> = Vec::new();
+        for name in names {
+            let st = match fstatat_nofollow(&node.fd, &name) {
+                Ok(s) => s,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            let file_type = st.st_mode & libc::S_IFMT;
+            if file_type == libc::S_IFDIR {
+                match open_dir_nofollow_at(&node.fd, &name) {
+                    Ok(child_fd) => subdirs.push(DirNode {
+                        fd: child_fd,
+                        name_in_parent: name,
+                        visited: false,
+                    }),
+                    // If swapped to a symlink between fstatat and openat, ELOOP is returned: unlink the symlink itself!
+                    Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                        if let Err(uerr) = unlinkat_entry(&node.fd, &name, false)
+                            && uerr.kind() != std::io::ErrorKind::NotFound
+                            && first_err.is_none()
+                        {
+                            first_err = Some(uerr);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            } else if let Err(err) = unlinkat_entry(&node.fd, &name, false)
+                && err.kind() != std::io::ErrorKind::NotFound
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+
+        node.visited = true;
+        nodes.push(node);
+        for sub in subdirs {
+            nodes.push(sub);
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
 fn remove_dir_iterative_no_follow(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<()> {
     let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
     let mut first_err: Option<std::io::Error> = None;
@@ -760,35 +1102,14 @@ fn remove_dir_iterative_no_follow(root: &Path, cancel: Option<&AtomicBool>) -> s
 
         stack.push((dir.clone(), true));
 
-        for item in read_dir {
-            let entry = match item {
-                Ok(e) => e,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    continue;
-                }
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
             };
             let ft = meta.file_type();
             if ft.is_symlink() || !ft.is_dir() {
-                if let Err(err) = fs::remove_file(&path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
+                let _ = fs::remove_file(&path);
             } else {
                 stack.push((path, false));
             }
@@ -805,6 +1126,7 @@ fn remove_dir_iterative_no_follow(root: &Path, cancel: Option<&AtomicBool>) -> s
 mod tests {
     use super::*;
     use std::fs::File;
+    use std::io::Write;
 
     struct TestDir(PathBuf);
 
@@ -1048,5 +1370,111 @@ mod tests {
             75 * 1024 * 1024 * 1024 / 10
         );
         assert_eq!(threshold_bytes(u64::MAX, 100), u64::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flock_rejects_concurrent_holder_and_works_without_creating_lock_file() {
+        let tmp = TestDir::new("flock");
+        write_marker(tmp.path());
+        let root_fd = open_dir_nofollow_path(tmp.path()).expect("open root");
+
+        let guard1 = RootLockGuard::try_acquire(&root_fd);
+        assert!(guard1.is_some(), "first flock should succeed");
+        assert!(
+            !tmp.path().join(RECLAIM_LOCK_FILENAME).exists(),
+            "flock must not create a lock file inside scratch"
+        );
+
+        let guard2 = RootLockGuard::try_acquire(&root_fd);
+        assert!(guard2.is_none(), "second concurrent flock must fail");
+
+        drop(guard1);
+        let guard3 = RootLockGuard::try_acquire(&root_fd);
+        assert!(guard3.is_some(), "flock must succeed after release");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_relative_removal_does_not_follow_inner_symlink_outside_root() {
+        let tmp = TestDir::new("fd-symlink");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let secret = outside.join("keep.txt");
+        fs::write(&secret, b"do-not-delete").expect("write secret");
+
+        let target = tmp.path().join("victim");
+        let nested = target.join("sub");
+        fs::create_dir_all(&nested).expect("mkdir nested");
+        let link = nested.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink outside");
+
+        remove_dir_iterative_no_follow(&target, None).expect("remove tree");
+        assert!(!target.exists());
+        assert!(secret.exists(), "outside file must never be deleted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measures_and_removes_tree_exceeding_path_max() {
+        let tmp = TestDir::new("path-max");
+        let root_dir = tmp.path().join("ultra-deep");
+        fs::create_dir_all(&root_dir).expect("mkdir ultra-deep");
+
+        // Build > 4500 bytes of path depth using openat + mkdirat (exceeds Linux PATH_MAX 4096).
+        let mut cur_fd = open_dir_nofollow_path(&root_dir).expect("open root");
+        let seg = c"abcd";
+        for _ in 0..950 {
+            let rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), seg.as_ptr(), 0o755) };
+            assert_eq!(rc, 0, "mkdirat failed: {}", std::io::Error::last_os_error());
+            cur_fd = open_dir_nofollow_at(&cur_fd, seg).expect("open child");
+        }
+        let leaf = c"leaf.bin";
+        let raw_file = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        assert!(raw_file >= 0);
+        let mut f = unsafe { File::from_raw_fd(raw_file) };
+        f.write_all(&vec![b'z'; 4096]).expect("write leaf");
+        f.sync_all().expect("sync leaf");
+        drop(f);
+        drop(cur_fd);
+
+        let mut seen = HashSet::new();
+        let (bytes, _) =
+            measure_dir_no_follow(&root_dir, UNIX_EPOCH, SystemTime::now(), &mut seen, 100_000);
+        assert!(
+            bytes >= 4096,
+            "expected >= 4096 bytes beyond PATH_MAX, got {bytes}"
+        );
+
+        remove_dir_iterative_no_follow(&root_dir, None).expect("remove ultra-deep tree");
+        assert!(!root_dir.exists());
+    }
+
+    #[test]
+    fn remove_entry_atomically_skips_entry_touched_after_scan() {
+        let tmp = TestDir::new("n7-touched");
+        let p = tmp.path().join("active.bin");
+        write_sized_file(&p, 4096);
+        let meta = fs::symlink_metadata(&p).expect("stat");
+        let now = SystemTime::now() + Duration::from_secs(10);
+        let entry = ScratchEntry {
+            name: OsString::from("active.bin"),
+            path: p.clone(),
+            size_bytes: 4096,
+            last_activity: SystemTime::now() - Duration::from_secs(10),
+            is_dir: false,
+            is_symlink: false,
+            id: FileIdentity::from_metadata(&meta),
+        };
+        let outcome = remove_entry_atomically(tmp.path(), &entry, now, None).expect("remove");
+        assert!(matches!(outcome, RemoveOutcome::Replaced));
+        assert!(p.exists(), "entry touched after scan must not be deleted");
     }
 }

@@ -60,6 +60,14 @@ async fn start_server(
         allowed_repos: Vec::new(),
         project_id: None,
     });
+    cfg.mcp.tokens.push(McpTokenPolicy {
+        token: "test-readonly-wildcard-token".to_string(),
+        principal: "test-readonly".to_string(),
+        role: McpRole::ReadOnly,
+        allowed_tools: vec!["*".to_string()],
+        allowed_repos: Vec::new(),
+        project_id: None,
+    });
 
     let server = DepotServer::bind(cfg).await.unwrap();
     let http_addr = server.http_addr();
@@ -145,6 +153,15 @@ async fn background_reclaimer_evicts_ttl_and_quota_and_exposes_metrics() {
         .await
         .unwrap();
     assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // ReadOnly token with wildcard "*" must still be rejected (N5).
+    let ro_resp = http
+        .post(format!("{base}/v1/scratch/reclaim"))
+        .bearer_auth("test-readonly-wildcard-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_resp.status(), StatusCode::UNAUTHORIZED);
 
     // Authenticated manual trigger returns a clean report with no additional evictions.
     let manual_resp = http

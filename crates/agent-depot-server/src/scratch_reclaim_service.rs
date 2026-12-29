@@ -80,11 +80,14 @@ fn is_authorized_for_reclaim(state: &AppState, headers: &HeaderMap) -> bool {
     let token_bytes = token.as_bytes();
     state.config().mcp.tokens.iter().any(|policy| {
         let matched = bool::from(policy.token.as_bytes().ct_eq(token_bytes));
-        let permitted = policy.role == McpRole::Admin
-            || policy
+        let permitted = match policy.role {
+            McpRole::Admin => true,
+            McpRole::Write => policy
                 .allowed_tools
                 .iter()
-                .any(|t| t == "*" || t == "depot_scratch_reclaim");
+                .any(|t| t == "*" || t == "depot_scratch_reclaim"),
+            McpRole::ReadOnly => false,
+        };
         matched && permitted
     })
 }
@@ -200,7 +203,13 @@ impl ScratchReclaimScheduler {
         );
 
         // Perform an initial sweep at startup so stale entries are cleared promptly.
-        self.run_once(cancel.clone()).await;
+        if self
+            .run_once_cancellable(cancel.clone(), &mut shutdown_rx)
+            .await
+        {
+            info!("background scratch reclaim daemon stopped cleanly");
+            return;
+        }
 
         let timer = tokio::time::sleep(interval);
         tokio::pin!(timer);
@@ -221,7 +230,9 @@ impl ScratchReclaimScheduler {
                     }
                 }
                 () = &mut timer => {
-                    self.run_once(cancel.clone()).await;
+                    if self.run_once_cancellable(cancel.clone(), &mut shutdown_rx).await {
+                        break;
+                    }
                     timer.as_mut().reset(tokio::time::Instant::now() + interval);
                 }
             }
@@ -230,21 +241,49 @@ impl ScratchReclaimScheduler {
         info!("background scratch reclaim daemon stopped cleanly");
     }
 
-    async fn run_once(&self, cancel: Arc<AtomicBool>) {
+    /// Execute one sweep while watching `shutdown_rx` so cancellation is set immediately
+    /// when shutdown arrives during an in-flight blocking sweep.
+    /// Returns `true` if shutdown was observed.
+    async fn run_once_cancellable(
+        &self,
+        cancel: Arc<AtomicBool>,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
         let Ok(_guard) = self.single_flight.try_lock() else {
             debug!("skipping scheduled scratch reclaim pass because another sweep is running");
             self.metrics.record_scratch_reclaim_run("scheduled", "busy");
-            return;
+            return *shutdown_rx.borrow();
         };
-        if let Ok(report) = run_reclaim_blocking(
+
+        let sweep_fut = run_reclaim_blocking(
             self.config.clone(),
             self.metrics.clone(),
             "scheduled",
-            Some(cancel),
-        )
-        .await
-        {
-            *self.last_report.write().await = Some(report);
+            Some(cancel.clone()),
+        );
+        tokio::pin!(sweep_fut);
+
+        tokio::select! {
+            biased;
+
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    cancel.store(true, Ordering::Relaxed);
+                    // Wait briefly for the blocking sweep to observe the cancel flag and unwind.
+                    let _ = sweep_fut.await;
+                    return true;
+                }
+                if let Ok(report) = sweep_fut.await {
+                    *self.last_report.write().await = Some(report);
+                }
+                false
+            }
+            res = &mut sweep_fut => {
+                if let Ok(report) = res {
+                    *self.last_report.write().await = Some(report);
+                }
+                false
+            }
         }
     }
 }
