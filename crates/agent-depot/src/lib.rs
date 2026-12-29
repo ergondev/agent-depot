@@ -21,6 +21,7 @@ pub mod mirrors;
 pub mod project_access;
 pub mod s3;
 pub mod scratch;
+pub mod scratch_reclaim;
 pub mod traits;
 pub mod worktrees;
 
@@ -127,6 +128,11 @@ pub use scratch::{
     validate_marker_filename, validate_mount_overlap, validate_mounts_against_protected,
     validate_scratch_thresholds, verify_scratch_marker, verify_scratch_marker_named,
     write_scratch_marker, write_scratch_marker_named,
+};
+pub use scratch_reclaim::{
+    DEFAULT_MAX_TRACKED_ENTRIES, DEFAULT_SCRATCH_RECLAIM_ENABLED,
+    DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS, RECLAIM_STAGING_PREFIX, ScratchReclaimReport,
+    reclaim_scratch, reclaim_scratch_with_limit, threshold_bytes,
 };
 pub use traits::CacheBackend;
 pub use worktrees::{

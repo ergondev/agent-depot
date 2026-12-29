@@ -56,6 +56,24 @@ persistence:
   size: 100Gi
 ```
 
+### Immutable Image Pinning and Optional `/scratch` Mount
+
+Pin an immutable image digest (overrides `image.tag`) and optionally mount `/scratch` for the background TTL & quota reclamation daemon:
+
+```yaml
+image:
+  repository: ghcr.io/ergondev/agent-depot
+  digest: sha256:<published-digest>
+
+scratchMount:
+  enabled: true
+  mountPath: /scratch
+  # Leave existingClaim empty to use hostPath (if set) or emptyDir.
+  existingClaim: ""
+  hostPath: ""
+  sizeLimit: 10Gi
+```
+
 ### Secrets Injection
 
 Never place credentials in `values.yaml` or ConfigMaps. Create a Kubernetes `Secret` externally and reference it via `secrets.existingSecret`:
@@ -141,6 +159,8 @@ config:
     reclaimThresholdPct: 75
     softQuotaPct: 80
     defaultTtlSeconds: 86400
+    reclaimEnabled: true
+    reclaimIntervalSeconds: 60
   mcp:
     enabled: true
     aclEnabled: true

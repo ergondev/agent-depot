@@ -47,10 +47,23 @@ Tools and agents must treat `/scratch/.EPHEMERAL_SCRATCH` as read-only runtime m
 
 ## Quota & Reclaim Behaviour
 
-1. **Below 75% usage**: normal read/write operation; no proactive reclaim.
-2. **At or above 75% usage (`reclaimThresholdPct`)**: the node reclaimer evicts expired entries (older than `ttlSeconds`) and unreferenced temporary directories, oldest first.
-3. **At or above 80% usage (`softQuotaPct`)**: XFS project soft quota warnings trigger and the grace timer begins. Workloads should release temporary files promptly to avoid hitting the hard quota.
+1. **Below 75% usage**: normal read/write operation; no proactive quota reclaim (entries older than `ttlSeconds` are still expired).
+2. **At or above 75% usage (`reclaimThresholdPct`)**: the background reclaimer evicts expired entries (older than `ttlSeconds`) first, then evicts remaining entries oldest-first until usage drops below `reclaimThresholdPct`, while always preserving `.EPHEMERAL_SCRATCH`.
+3. **At or above 80% usage (`softQuotaPct`)**: soft quota warnings are logged and `agent_depot_scratch_soft_quota_exceeded` is set to `1`. Workloads should release temporary files promptly to avoid hitting the hard quota.
 4. **At 100% (`quotaBytes`)**: writes fail with `EDQUOT` / `ENOSPC`.
+
+### Daemon Control & Metrics
+
+- `GET /v1/scratch/reclaim/status`: returns active thresholds, interval, and the latest reclaim report.
+- `POST /v1/scratch/reclaim`: triggers an immediate reclaim pass and returns its report.
+- Prometheus/VictoriaMetrics telemetry on `/metrics`:
+  - `agent_depot_scratch_used_bytes`
+  - `agent_depot_scratch_quota_bytes`
+  - `agent_depot_scratch_usage_ratio`
+  - `agent_depot_scratch_soft_quota_exceeded`
+  - `agent_depot_scratch_reclaim_runs_total{trigger,result}`
+  - `agent_depot_scratch_evicted_entries_total{reason}`
+  - `agent_depot_scratch_evicted_bytes_total{reason}`
 
 ## Agent Obligations
 

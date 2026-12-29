@@ -101,6 +101,9 @@ jobs:
       - name: Render full-feature templates
         run: |
           helm template agent-depot deploy/charts/agent-depot \
+            --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+            --set scratchMount.enabled=true \
+            --set scratchMount.sizeLimit=10Gi \
             --set persistence.enabled=true \
             --set serviceMonitor.enabled=true \
             --set networkPolicy.enabled=true \

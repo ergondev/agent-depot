@@ -14,6 +14,7 @@ pub mod mcp_service;
 pub mod metrics;
 pub mod mirrors_service;
 pub mod reconciler;
+pub mod scratch_reclaim_service;
 pub mod state;
 pub mod webhooks;
 pub mod worktrees_service;
@@ -35,6 +36,7 @@ use crate::icons_service::sync_icons;
 use crate::reconciler::{
     DepotReconcileHandler, ReconcileHandler, ReconcileQueue, Reconciler, ReconcilerConfig,
 };
+use crate::scratch_reclaim_service::ScratchReclaimScheduler;
 use crate::state::AppState;
 use crate::webhooks::WebhookRegistry;
 
@@ -216,7 +218,14 @@ impl DepotServer {
             state.config().backup.enabled,
             std::time::Duration::from_secs(state.config().backup.interval_seconds),
         );
-        let backup_fut = backup_scheduler.run(shutdown_rx);
+        let backup_fut = backup_scheduler.run(shutdown_rx.clone());
+
+        let scratch_reclaimer = ScratchReclaimScheduler::new(
+            state.config().scratch.clone(),
+            state.metrics().clone(),
+            state.last_scratch_reclaim_handle(),
+        );
+        let scratch_reclaim_fut = scratch_reclaimer.run(shutdown_rx);
 
         state.set_ready(true);
         info!(
@@ -242,12 +251,13 @@ impl DepotServer {
                 .map_err(DepotError::from)
         };
 
-        let (http_res, grpc_res, (), (), ()) = tokio::join!(
+        let (http_res, grpc_res, (), (), (), ()) = tokio::join!(
             http_fut,
             grpc_fut,
             reconciler_fut,
             peer_sync_fut,
-            backup_fut
+            backup_fut,
+            scratch_reclaim_fut
         );
         coordinator.abort();
 

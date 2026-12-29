@@ -36,7 +36,11 @@ spec:
         - name: {{ .Chart.Name }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- if .Values.image.digest }}
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          {{- else }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - serve
@@ -104,6 +108,10 @@ spec:
               mountPath: {{ .Values.persistence.mountPath }}
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.scratchMount.enabled }}
+            - name: scratch
+              mountPath: {{ .Values.scratchMount.mountPath }}
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -117,6 +125,24 @@ spec:
           {{- end }}
         - name: tmp
           emptyDir: {}
+        {{- if .Values.scratchMount.enabled }}
+        - name: scratch
+          {{- if .Values.scratchMount.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.scratchMount.existingClaim }}
+          {{- else if .Values.scratchMount.hostPath }}
+          hostPath:
+            path: {{ .Values.scratchMount.hostPath }}
+            type: {{ .Values.scratchMount.hostPathType | default "DirectoryOrCreate" }}
+          {{- else }}
+          emptyDir:
+            {{- if .Values.scratchMount.sizeLimit }}
+            sizeLimit: {{ .Values.scratchMount.sizeLimit }}
+            {{- else }}
+            {}
+            {{- end }}
+          {{- end }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

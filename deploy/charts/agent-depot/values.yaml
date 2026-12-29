@@ -5,6 +5,8 @@ image:
   pullPolicy: IfNotPresent
   # Defaults to Chart.appVersion when empty.
   tag: ""
+  # Optional immutable digest (e.g. sha256:...). Overrides tag when set.
+  digest: ""
 
 imagePullSecrets: []
 nameOverride: ""
@@ -156,6 +158,8 @@ config:
     reclaimThresholdPct: 75
     softQuotaPct: 80
     defaultTtlSeconds: 86400
+    reclaimEnabled: true
+    reclaimIntervalSeconds: 60
   mcp:
     enabled: true
     aclEnabled: true
@@ -207,6 +211,18 @@ persistence:
   mountPath: /var/lib/agent-depot
   existingClaim: ""
   annotations: {}
+
+# Optional ephemeral /scratch volume mount for background TTL & quota reclamation.
+scratchMount:
+  enabled: false
+  mountPath: /scratch
+  # Optional existing PVC name. When empty, uses hostPath if set, otherwise emptyDir.
+  existingClaim: ""
+  # Optional hostPath (e.g. node XFS pquota scratch mount). Used only if existingClaim is empty.
+  hostPath: ""
+  hostPathType: DirectoryOrCreate
+  # Optional emptyDir sizeLimit (e.g. 10Gi) when neither existingClaim nor hostPath is set.
+  sizeLimit: ""
 
 resources:
   requests:

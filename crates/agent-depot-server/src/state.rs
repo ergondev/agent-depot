@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, RwLock};
 
 use agent_depot::{
     ArtefactManager, BackupManager, BundleManager, CargoSparseCache, Config, ExternalMountRegistry,
     FileDeckClient, IconStore, LfsStore, MirrorManager, NodeStatus, NpmCache, ObjectStore,
-    OciCache, ProjectionConfig, SharedBuildCache, VERSION, WorktreeManager, build_object_store,
+    OciCache, ProjectionConfig, ScratchReclaimReport, SharedBuildCache, VERSION, WorktreeManager,
+    build_object_store,
 };
 
 use crate::metrics::Metrics;
@@ -45,6 +46,7 @@ struct AppStateInner {
     artefacts: ArtefactManager,
     external_mounts: ExternalMountRegistry,
     filedeck_client: Option<FileDeckClient>,
+    last_scratch_reclaim_report: Arc<RwLock<Option<ScratchReclaimReport>>>,
 }
 
 impl AppState {
@@ -155,6 +157,7 @@ impl AppState {
                 artefacts,
                 external_mounts,
                 filedeck_client,
+                last_scratch_reclaim_report: Arc::new(RwLock::new(None)),
             }),
         })
     }
@@ -268,6 +271,21 @@ impl AppState {
     /// Borrow the optional embedded [`FileDeckClient`].
     pub fn filedeck_client(&self) -> Option<&FileDeckClient> {
         self.inner.filedeck_client.as_ref()
+    }
+
+    /// Clone the shared handle storing the latest scratch reclaim report.
+    pub fn last_scratch_reclaim_handle(&self) -> Arc<RwLock<Option<ScratchReclaimReport>>> {
+        self.inner.last_scratch_reclaim_report.clone()
+    }
+
+    /// Return the most recent scratch reclamation pass report, if any.
+    pub async fn last_scratch_reclaim_report(&self) -> Option<ScratchReclaimReport> {
+        self.inner.last_scratch_reclaim_report.read().await.clone()
+    }
+
+    /// Record the latest scratch reclamation pass report.
+    pub async fn set_last_scratch_reclaim_report(&self, report: ScratchReclaimReport) {
+        *self.inner.last_scratch_reclaim_report.write().await = Some(report);
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.

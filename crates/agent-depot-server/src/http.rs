@@ -22,6 +22,7 @@ use crate::icons_service::{
 use crate::lfs_service;
 use crate::mcp_service;
 use crate::mirrors_service;
+use crate::scratch_reclaim_service;
 use crate::state::AppState;
 use crate::webhooks::{handle_github_webhook, handle_gitlab_webhook};
 use crate::worktrees_service;
@@ -53,6 +54,7 @@ pub fn router(state: AppState) -> Router {
         .merge(lfs_service::routes())
         .merge(artefacts_service::routes())
         .merge(contracts_service::routes())
+        .merge(scratch_reclaim_service::routes())
         .merge(external_mounts_service::routes())
         .merge(mcp_service::routes())
         .route("/webhooks/github", post(handle_github_webhook))
