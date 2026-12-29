@@ -19,10 +19,13 @@
 //!   scratch users cannot block reclamation.
 //! - Uses actual disk block usage (`st_blocks * 512`) and `(dev, ino)`
 //!   deduplication on Unix so sparse files and hard links cannot skew quotas.
-//! - Rechecks `(dev, ino)` and activity before removal, and for directories
-//!   re-measures the staged tree after rename (rolling back if a nested write
-//!   occurred since the scan). A small window remains for writers that already
-//!   hold an open file descriptor to a file inside a directory being removed.
+//! - Rechecks `(dev, ino)` and timestamps before and after moving directories
+//!   through a two-phase staging rename (`.agent-depot-checking-*` -> re-measure
+//!   descendant `ctime` and root `mtime` -> `.agent-depot-reclaim-*`). Leftover
+//!   checking entries are treated as normal entries (never blindly wiped), so a
+//!   concurrent pod during rolling update or a failed rollback cannot delete live
+//!   data. A small window remains for writers that already hold an open file
+//!   descriptor to a file inside a directory being removed.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -54,7 +57,12 @@ pub const DEFAULT_SCRATCH_RECLAIM_ENABLED: bool = false;
 /// Default interval in seconds between background scratch reclaim sweeps.
 pub const DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS: u64 = 60;
 
-/// Hidden prefix used for atomic staging renames before deletion.
+/// Hidden prefix used for phase-1 verification renames. Leftover entries with
+/// this prefix are subject to normal TTL/quota rules (never blindly wiped).
+pub const RECLAIM_CHECKING_PREFIX: &str = ".agent-depot-checking-";
+
+/// Hidden prefix used for phase-2 deletion staging renames (only applied after
+/// the directory tree passes the post-rename activity recheck).
 pub const RECLAIM_STAGING_PREFIX: &str = ".agent-depot-reclaim-";
 
 /// Hidden lock file placed inside the scratch root during a sweep.
@@ -158,8 +166,31 @@ struct ScratchEntry {
     is_dir: bool,
     is_symlink: bool,
     id: FileIdentity,
+    /// Unclamped root `mtime` captured during scan (untouched by `rename()`).
+    scanned_root_mtime: SystemTime,
+    /// Unclamped max descendant `ctime` captured during scan (kernel-controlled).
+    scanned_max_descendant_ctime: SystemTime,
     /// `false` if measurement encountered an error or cancellation; never evict when `false`.
     complete: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MeasureResult {
+    size_bytes: u64,
+    last_activity: SystemTime,
+    max_descendant_ctime: SystemTime,
+    complete: bool,
+}
+
+fn staging_nonce() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let stack_salt = (&seq as *const u64) as usize as u64;
+    nanos ^ (pid.rotate_left(17)) ^ (seq.rotate_left(31)) ^ stack_salt
 }
 
 enum LockOutcome {
@@ -482,7 +513,7 @@ pub fn reclaim_scratch_with_lock_dir(
             };
             let is_symlink = meta.file_type().is_symlink();
             let is_dir = meta.file_type().is_dir() && !is_symlink;
-            let (staging_bytes, _, _) = if is_dir {
+            let staging_bytes = if is_dir {
                 measure_dir_no_follow(
                     &path,
                     UNIX_EPOCH,
@@ -491,12 +522,9 @@ pub fn reclaim_scratch_with_lock_dir(
                     max_tracked_entries,
                     cancel,
                 )
+                .size_bytes
             } else {
-                (
-                    entry_disk_bytes(&meta, &mut seen_inodes, max_tracked_entries),
-                    UNIX_EPOCH,
-                    true,
-                )
+                entry_disk_bytes(&meta, &mut seen_inodes, max_tracked_entries)
             };
             match remove_staged_path_iterative(&path, cancel) {
                 Ok(()) => {
@@ -525,9 +553,10 @@ pub fn reclaim_scratch_with_lock_dir(
         let is_symlink = ft.is_symlink();
         let is_dir = ft.is_dir() && !is_symlink;
         let base_activity = entry_activity_time(&meta, now);
+        let root_mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         let id = FileIdentity::from_metadata(&meta);
 
-        let (size_bytes, last_activity, complete) = if is_dir {
+        let measured = if is_dir {
             measure_dir_no_follow(
                 &path,
                 base_activity,
@@ -537,30 +566,33 @@ pub fn reclaim_scratch_with_lock_dir(
                 cancel,
             )
         } else {
-            (
-                entry_disk_bytes(&meta, &mut seen_inodes, max_tracked_entries),
-                base_activity,
-                true,
-            )
+            MeasureResult {
+                size_bytes: entry_disk_bytes(&meta, &mut seen_inodes, max_tracked_entries),
+                last_activity: base_activity,
+                max_descendant_ctime: UNIX_EPOCH,
+                complete: true,
+            }
         };
 
-        if !complete {
+        if !measured.complete {
             report.errors += 1;
         }
 
-        used_bytes = used_bytes.saturating_add(size_bytes);
+        used_bytes = used_bytes.saturating_add(measured.size_bytes);
         report.entries_scanned += 1;
 
         if entries.len() < max_tracked_entries {
             entries.push(ScratchEntry {
                 name,
                 path,
-                size_bytes,
-                last_activity,
+                size_bytes: measured.size_bytes,
+                last_activity: measured.last_activity,
                 is_dir,
                 is_symlink,
                 id,
-                complete,
+                scanned_root_mtime: root_mtime,
+                scanned_max_descendant_ctime: measured.max_descendant_ctime,
+                complete: measured.complete,
             });
         } else {
             report.truncated = true;
@@ -883,6 +915,20 @@ fn stat_disk_bytes(
 }
 
 #[cfg(unix)]
+fn stat_ctime(st: &libc::stat) -> SystemTime {
+    if st.st_ctime >= 0 {
+        UNIX_EPOCH
+            .checked_add(Duration::new(
+                st.st_ctime as u64,
+                st.st_ctime_nsec.max(0) as u32,
+            ))
+            .unwrap_or(UNIX_EPOCH)
+    } else {
+        UNIX_EPOCH
+    }
+}
+
+#[cfg(unix)]
 fn stat_activity_time(st: &libc::stat, now: SystemTime) -> SystemTime {
     let to_sys = |secs: i64, nsec: i64| -> SystemTime {
         if secs >= 0 {
@@ -894,7 +940,7 @@ fn stat_activity_time(st: &libc::stat, now: SystemTime) -> SystemTime {
         }
     };
     let mtime = to_sys(st.st_mtime, st.st_mtime_nsec);
-    let ctime = to_sys(st.st_ctime, st.st_ctime_nsec);
+    let ctime = stat_ctime(st);
     std::cmp::min(std::cmp::max(mtime, ctime), now)
 }
 
@@ -902,8 +948,7 @@ fn stat_activity_time(st: &libc::stat, now: SystemTime) -> SystemTime {
 /// On Unix, uses iterative `O(1)`-FD traversal (`openat(O_DIRECTORY | O_NOFOLLOW)`,
 /// `fstatat(AT_SYMLINK_NOFOLLOW)`, and verified `openat("..")`) so wide or deep
 /// trees cannot exhaust file descriptors, overflow the stack, or hit `PATH_MAX`.
-/// Returns `(size_bytes, newest_activity, complete)`. Any non-`NotFound` error or
-/// cancellation sets `complete = false` so callers fail closed and never evict.
+/// Any non-`NotFound` error or cancellation sets `complete = false` so callers fail closed.
 #[cfg(unix)]
 fn measure_dir_no_follow(
     dir: &Path,
@@ -912,16 +957,33 @@ fn measure_dir_no_follow(
     seen_inodes: &mut HashSet<(u64, u64)>,
     max_inodes: usize,
     cancel: Option<&AtomicBool>,
-) -> (u64, SystemTime, bool) {
+) -> MeasureResult {
     let mut cur_fd = match open_dir_nofollow_path(dir) {
         Ok(fd) => fd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (0, initial_activity, true);
+            return MeasureResult {
+                size_bytes: 0,
+                last_activity: initial_activity,
+                max_descendant_ctime: UNIX_EPOCH,
+                complete: true,
+            };
         }
-        Err(_) => return (0, initial_activity, false),
+        Err(_) => {
+            return MeasureResult {
+                size_bytes: 0,
+                last_activity: initial_activity,
+                max_descendant_ctime: UNIX_EPOCH,
+                complete: false,
+            };
+        }
     };
     let Ok(root_st) = fstat_fd(&cur_fd) else {
-        return (0, initial_activity, false);
+        return MeasureResult {
+            size_bytes: 0,
+            last_activity: initial_activity,
+            max_descendant_ctime: UNIX_EPOCH,
+            complete: false,
+        };
     };
     let mut cur_dev = root_st.st_dev;
     let mut cur_ino = root_st.st_ino;
@@ -934,6 +996,7 @@ fn measure_dir_no_follow(
 
     let mut total_bytes: u64 = 0;
     let mut newest_activity = initial_activity;
+    let mut max_descendant_ctime = UNIX_EPOCH;
     let mut complete = true;
     let mut stack: Vec<MeasureFrame> = Vec::new();
     let mut cur_pending: Vec<CString> = Vec::new();
@@ -941,7 +1004,12 @@ fn measure_dir_no_follow(
 
     loop {
         if is_cancelled(cancel) {
-            return (total_bytes, newest_activity, false);
+            return MeasureResult {
+                size_bytes: total_bytes,
+                last_activity: newest_activity,
+                max_descendant_ctime,
+                complete: false,
+            };
         }
 
         if !cur_scanned {
@@ -950,7 +1018,12 @@ fn measure_dir_no_follow(
                 Ok(names) => {
                     for name in names {
                         if is_cancelled(cancel) {
-                            return (total_bytes, newest_activity, false);
+                            return MeasureResult {
+                                size_bytes: total_bytes,
+                                last_activity: newest_activity,
+                                max_descendant_ctime,
+                                complete: false,
+                            };
                         }
                         let st = match fstatat_nofollow(&cur_fd, &name) {
                             Ok(s) => s,
@@ -963,6 +1036,10 @@ fn measure_dir_no_follow(
                         let activity = stat_activity_time(&st, now);
                         if activity > newest_activity {
                             newest_activity = activity;
+                        }
+                        let ctime = stat_ctime(&st);
+                        if ctime > max_descendant_ctime {
+                            max_descendant_ctime = ctime;
                         }
                         let file_type = st.st_mode & libc::S_IFMT;
                         if file_type == libc::S_IFDIR {
@@ -986,7 +1063,12 @@ fn measure_dir_no_follow(
         let mut descended = false;
         while let Some(child_name) = cur_pending.pop() {
             if is_cancelled(cancel) {
-                return (total_bytes, newest_activity, false);
+                return MeasureResult {
+                    size_bytes: total_bytes,
+                    last_activity: newest_activity,
+                    max_descendant_ctime,
+                    complete: false,
+                };
             }
             match open_dir_nofollow_at(&cur_fd, &child_name) {
                 Ok(child_fd) => match fstat_fd(&child_fd) {
@@ -1017,6 +1099,10 @@ fn measure_dir_no_follow(
                             let activity = stat_activity_time(&st, now);
                             if activity > newest_activity {
                                 newest_activity = activity;
+                            }
+                            let ctime = stat_ctime(&st);
+                            if ctime > max_descendant_ctime {
+                                max_descendant_ctime = ctime;
                             }
                             total_bytes = total_bytes.saturating_add(stat_disk_bytes(
                                 &st,
@@ -1067,7 +1153,12 @@ fn measure_dir_no_follow(
         cur_scanned = true;
     }
 
-    (total_bytes, newest_activity, complete)
+    MeasureResult {
+        size_bytes: total_bytes,
+        last_activity: newest_activity,
+        max_descendant_ctime,
+        complete,
+    }
 }
 
 #[cfg(not(unix))]
@@ -1078,15 +1169,21 @@ fn measure_dir_no_follow(
     seen_inodes: &mut HashSet<(u64, u64)>,
     max_inodes: usize,
     cancel: Option<&AtomicBool>,
-) -> (u64, SystemTime, bool) {
+) -> MeasureResult {
     let mut total_bytes: u64 = 0;
     let mut newest_activity = initial_activity;
+    let mut max_descendant_ctime = UNIX_EPOCH;
     let mut complete = true;
     let mut stack = vec![dir.to_path_buf()];
 
     while let Some(current) = stack.pop() {
         if is_cancelled(cancel) {
-            return (total_bytes, newest_activity, false);
+            return MeasureResult {
+                size_bytes: total_bytes,
+                last_activity: newest_activity,
+                max_descendant_ctime,
+                complete: false,
+            };
         }
         let read_dir = match fs::read_dir(&current) {
             Ok(rd) => rd,
@@ -1098,7 +1195,12 @@ fn measure_dir_no_follow(
         };
         for item in read_dir {
             if is_cancelled(cancel) {
-                return (total_bytes, newest_activity, false);
+                return MeasureResult {
+                    size_bytes: total_bytes,
+                    last_activity: newest_activity,
+                    max_descendant_ctime,
+                    complete: false,
+                };
             }
             let Ok(entry) = item else {
                 complete = false;
@@ -1117,6 +1219,9 @@ fn measure_dir_no_follow(
             if activity > newest_activity {
                 newest_activity = activity;
             }
+            if activity > max_descendant_ctime {
+                max_descendant_ctime = activity;
+            }
             let ft = meta.file_type();
             if ft.is_dir() && !ft.is_symlink() {
                 stack.push(path);
@@ -1127,13 +1232,20 @@ fn measure_dir_no_follow(
         }
     }
 
-    (total_bytes, newest_activity, complete)
+    MeasureResult {
+        size_bytes: total_bytes,
+        last_activity: newest_activity,
+        max_descendant_ctime,
+        complete,
+    }
 }
 
-/// Recheck `(dev, ino)` and last-activity timestamp before removal (preventing TOCTOU
-/// deletion of replaced or freshly touched data), then atomically rename directories to
-/// a hidden staging path and delete them via fd-relative `openat`/`unlinkat` calls.
-/// On partial removal failure, attempts to roll the staging rename back to its original path.
+/// Recheck `(dev, ino)` and timestamps before removal (preventing TOCTOU deletion of
+/// replaced or freshly touched data), then use a two-phase staging rename for directories:
+/// 1. Rename to `.agent-depot-checking-<pid>-<nonce>-<seq>` (not blindly wiped on next sweep).
+/// 2. Re-measure descendant `ctime` (unclamped, kernel-controlled) and root `mtime`.
+/// 3. Promote to `.agent-depot-reclaim-<pid>-<nonce>-<seq>` only after the recheck passes,
+///    then delete via `O(1)`-FD `openat`/`unlinkat` traversal.
 fn remove_entry_atomically(
     root: &Path,
     entry: &ScratchEntry,
@@ -1152,12 +1264,10 @@ fn remove_entry_atomically(
         return Ok(RemoveOutcome::Replaced);
     }
 
-    // N7: skip deletion if the entry was modified/touched after the initial scan.
-    if entry_activity_time(&current_meta, now) > entry.last_activity {
-        return Ok(RemoveOutcome::Replaced);
-    }
-
     if entry.is_symlink || !entry.is_dir {
+        if entry_activity_time(&current_meta, now) > entry.last_activity {
+            return Ok(RemoveOutcome::Replaced);
+        }
         return match fs::remove_file(&entry.path) {
             Ok(()) => Ok(RemoveOutcome::Removed),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1167,11 +1277,32 @@ fn remove_entry_atomically(
         };
     }
 
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_name = format!("{RECLAIM_STAGING_PREFIX}{}-{seq}", std::process::id());
-    let staging_path = root.join(staging_name);
+    // M2: pre-check before renaming so active directories never flicker out of place.
+    let current_root_mtime = current_meta.modified().unwrap_or(UNIX_EPOCH);
+    if current_root_mtime != entry.scanned_root_mtime {
+        return Ok(RemoveOutcome::Replaced);
+    }
+    let mut precheck_inodes = HashSet::new();
+    let precheck = measure_dir_no_follow(
+        &entry.path,
+        UNIX_EPOCH,
+        now,
+        &mut precheck_inodes,
+        DEFAULT_MAX_TRACKED_ENTRIES,
+        cancel,
+    );
+    if !precheck.complete || precheck.max_descendant_ctime > entry.scanned_max_descendant_ctime {
+        return Ok(RemoveOutcome::Replaced);
+    }
 
-    match fs::rename(&entry.path, &staging_path) {
+    let nonce = staging_nonce();
+    let pid = std::process::id();
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let checking_path = root.join(format!("{RECLAIM_CHECKING_PREFIX}{pid}-{nonce}-{seq}"));
+    let staging_path = root.join(format!("{RECLAIM_STAGING_PREFIX}{pid}-{nonce}-{seq}"));
+
+    // Phase 1: move to checking prefix (treated as normal entry if process crashes or overlaps).
+    match fs::rename(&entry.path, &checking_path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RemoveOutcome::AlreadyGone);
@@ -1179,46 +1310,76 @@ fn remove_entry_atomically(
         Err(err) => return Err(err),
     }
 
-    // N7: re-measure the staged directory tree before deleting so nested writes
-    // that occurred between the initial scan and the rename are preserved.
-    // Use only `mtime` for the renamed root itself because `rename()` bumps its `ctime`;
-    // descendants still use `max(mtime, ctime)` inside `measure_dir_no_follow`.
-    let recheck_now = std::cmp::max(now, SystemTime::now());
-    let staging_meta = match fs::symlink_metadata(&staging_path) {
+    // M2/M3: verify root `mtime` is unchanged and no descendant `ctime` advanced.
+    // Users cannot forge `ctime`, and a pre-existing future `mtime` matches exactly.
+    let checking_meta = match fs::symlink_metadata(&checking_path) {
         Ok(m) => m,
         Err(err) => {
-            if fs::symlink_metadata(&entry.path).is_err() {
-                let _ = fs::rename(&staging_path, &entry.path);
-            }
+            let _ = rollback_staged_entry(&checking_path, &entry.path);
             return Err(err);
         }
     };
-    let staged_base = std::cmp::min(staging_meta.modified().unwrap_or(UNIX_EPOCH), recheck_now);
+    let checking_root_mtime = checking_meta.modified().unwrap_or(UNIX_EPOCH);
     let mut recheck_inodes = HashSet::new();
-    let (_, staged_activity, staged_complete) = measure_dir_no_follow(
-        &staging_path,
-        staged_base,
-        recheck_now,
+    let recheck = measure_dir_no_follow(
+        &checking_path,
+        UNIX_EPOCH,
+        now,
         &mut recheck_inodes,
         DEFAULT_MAX_TRACKED_ENTRIES,
         cancel,
     );
-    if !staged_complete || staged_activity > entry.last_activity {
-        if fs::symlink_metadata(&entry.path).is_err() {
-            let _ = fs::rename(&staging_path, &entry.path);
-        }
+    if checking_root_mtime != entry.scanned_root_mtime
+        || !recheck.complete
+        || recheck.max_descendant_ctime > entry.scanned_max_descendant_ctime
+    {
+        rollback_staged_entry(&checking_path, &entry.path)?;
         return Ok(RemoveOutcome::Replaced);
     }
 
+    // Phase 2: promote to reclaim staging prefix only after verification passed.
+    if let Err(err) = fs::rename(&checking_path, &staging_path) {
+        let _ = rollback_staged_entry(&checking_path, &entry.path);
+        return Err(err);
+    }
+
     if let Err(err) = remove_dir_iterative_no_follow(&staging_path, cancel) {
-        // Attempt rollback so a partial failure (e.g. undeletable inner dir) doesn't hide live data.
-        if fs::symlink_metadata(&entry.path).is_err() {
-            let _ = fs::rename(&staging_path, &entry.path);
+        if let Err(rerr) = rollback_staged_entry(&staging_path, &entry.path) {
+            warn!(
+                staging = %staging_path.display(),
+                original = %entry.path.display(),
+                error = %rerr,
+                "failed to roll back partially deleted directory"
+            );
         }
         return Err(err);
     }
 
     Ok(RemoveOutcome::Removed)
+}
+
+fn rollback_staged_entry(staged_path: &Path, original_path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(original_path).is_ok() {
+        warn!(
+            staged = %staged_path.display(),
+            original = %original_path.display(),
+            "cannot roll back live scratch directory because original path was recreated; leaving under checking prefix"
+        );
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "original path recreated before rollback",
+        ));
+    }
+    if let Err(err) = fs::rename(staged_path, original_path) {
+        warn!(
+            staged = %staged_path.display(),
+            original = %original_path.display(),
+            error = %err,
+            "failed to roll back live scratch directory; leaving under checking prefix"
+        );
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn remove_staged_path_iterative(path: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<()> {
@@ -1858,7 +2019,7 @@ mod tests {
         drop(cur_fd);
 
         let mut seen = HashSet::new();
-        let (bytes, _, complete) = measure_dir_no_follow(
+        let measured = measure_dir_no_follow(
             &root_dir,
             UNIX_EPOCH,
             SystemTime::now(),
@@ -1866,10 +2027,14 @@ mod tests {
             100_000,
             None,
         );
-        assert!(complete, "ultra-deep measurement must complete cleanly");
         assert!(
-            bytes >= 4096,
-            "expected >= 4096 bytes beyond PATH_MAX, got {bytes}"
+            measured.complete,
+            "ultra-deep measurement must complete cleanly"
+        );
+        assert!(
+            measured.size_bytes >= 4096,
+            "expected >= 4096 bytes beyond PATH_MAX, got {}",
+            measured.size_bytes
         );
 
         remove_dir_iterative_no_follow(&root_dir, None).expect("remove ultra-deep tree");
@@ -1889,7 +2054,7 @@ mod tests {
         write_sized_file(&wide.join("d-1199").join("payload.bin"), 4096);
 
         let mut seen = HashSet::new();
-        let (bytes, _, complete) = measure_dir_no_follow(
+        let measured = measure_dir_no_follow(
             &wide,
             UNIX_EPOCH,
             SystemTime::now(),
@@ -1897,8 +2062,12 @@ mod tests {
             100_000,
             None,
         );
-        assert!(complete, "wide tree measurement must be complete");
-        assert!(bytes >= 4096, "expected >= 4096 bytes, got {bytes}");
+        assert!(measured.complete, "wide tree measurement must be complete");
+        assert!(
+            measured.size_bytes >= 4096,
+            "expected >= 4096 bytes, got {}",
+            measured.size_bytes
+        );
 
         remove_dir_iterative_no_follow(&wide, None).expect("remove wide tree");
         assert!(!wide.exists());
@@ -1919,6 +2088,8 @@ mod tests {
             is_dir: false,
             is_symlink: false,
             id: FileIdentity::from_metadata(&meta),
+            scanned_root_mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+            scanned_max_descendant_ctime: UNIX_EPOCH,
             complete: true,
         };
         let outcome = remove_entry_atomically(tmp.path(), &entry, now, None).expect("remove");
@@ -1936,7 +2107,7 @@ mod tests {
         write_sized_file(&file, 4096);
 
         let dir_meta = fs::symlink_metadata(&dir).expect("stat dir");
-        // Pretend the initial scan ran 10 seconds before the nested file was written.
+        // Pretend the initial scan observed an older descendant ctime before the write.
         let scan_activity = SystemTime::now() - Duration::from_secs(10);
         let now = SystemTime::now() + Duration::from_secs(10);
         let entry = ScratchEntry {
@@ -1947,16 +2118,74 @@ mod tests {
             is_dir: true,
             is_symlink: false,
             id: FileIdentity::from_metadata(&dir_meta),
+            scanned_root_mtime: dir_meta.modified().unwrap_or(UNIX_EPOCH),
+            scanned_max_descendant_ctime: scan_activity,
             complete: true,
         };
 
         let outcome = remove_entry_atomically(tmp.path(), &entry, now, None).expect("remove");
         assert!(
             matches!(outcome, RemoveOutcome::Replaced),
-            "nested write after scan must abort removal and roll back"
+            "nested write after scan must abort removal and preserve dir"
         );
-        assert!(dir.exists(), "rolled-back directory must exist");
+        assert!(dir.exists(), "directory must exist");
         assert!(file.exists(), "nested file must be preserved");
+    }
+
+    #[test]
+    fn checking_prefix_entry_is_not_blindly_wiped_as_staging() {
+        let tmp = TestDir::new("m1-checking");
+        write_marker(tmp.path());
+        let checking_dir = tmp.path().join(format!("{RECLAIM_CHECKING_PREFIX}1-abc-0"));
+        fs::create_dir_all(&checking_dir).expect("mkdir checking");
+        let bytes = write_sized_file(&checking_dir.join("live.bin"), 4096);
+
+        // Fresh checking entry below quota and TTL must NOT be deleted as stale staging.
+        let cfg = base_config(tmp.path(), bytes * 10, 3600);
+        let report = reclaim_scratch(&cfg, SystemTime::now()).expect("reclaim");
+        assert_eq!(report.cleaned_staging_entries, 0);
+        assert_eq!(report.total_evicted_entries(), 0);
+        assert!(checking_dir.join("live.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn future_mtime_does_not_exempt_directory_from_quota_eviction() {
+        let tmp = TestDir::new("m3-future-mtime");
+        write_marker(tmp.path());
+        let big = tmp.path().join("big-future");
+        fs::create_dir_all(&big).expect("mkdir big");
+        let big_file = big.join("data.bin");
+        let big_bytes = write_sized_file(&big_file, 16 * 1024);
+
+        // Set a far-future mtime (2099) on the nested file using libc::utimensat.
+        let cpath = path_to_cstring(&big_file).expect("cpath");
+        let times = [
+            libc::timespec {
+                tv_sec: 4_070_908_800,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 4_070_908_800,
+                tv_nsec: 0,
+            },
+        ];
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(
+            rc,
+            0,
+            "utimensat failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // Quota equals big_bytes so 75% threshold forces eviction of `big-future`.
+        let cfg = base_config(tmp.path(), big_bytes, 86_400);
+        let report = reclaim_scratch(&cfg, SystemTime::now()).expect("reclaim");
+        assert_eq!(report.evicted_quota_entries, 1);
+        assert!(
+            !big.exists(),
+            "future mtime must not exempt directory from quota eviction"
+        );
     }
 
     #[test]
@@ -1967,7 +2196,7 @@ mod tests {
         write_sized_file(&dir.join("file.bin"), 4096);
         let cancel = AtomicBool::new(true);
         let mut seen = HashSet::new();
-        let (_, _, complete) = measure_dir_no_follow(
+        let measured = measure_dir_no_follow(
             &dir,
             UNIX_EPOCH,
             SystemTime::now(),
@@ -1976,7 +2205,7 @@ mod tests {
             Some(&cancel),
         );
         assert!(
-            !complete,
+            !measured.complete,
             "cancelled measurement must return complete=false"
         );
     }
