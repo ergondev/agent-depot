@@ -37,6 +37,9 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           {{- if .Values.image.digest }}
+          {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .Values.image.digest) }}
+          {{- fail (printf "image.digest must match ^sha256:[a-f0-9]{64}$, got %q" .Values.image.digest) }}
+          {{- end }}
           image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
           {{- else }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -109,8 +112,11 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- if .Values.scratchMount.enabled }}
+            {{- if ne .Values.scratchMount.mountPath .Values.config.scratch.mountPath }}
+            {{- fail (printf "scratchMount.mountPath (%q) must match config.scratch.mountPath (%q)" .Values.scratchMount.mountPath .Values.config.scratch.mountPath) }}
+            {{- end }}
             - name: scratch
-              mountPath: {{ .Values.scratchMount.mountPath }}
+              mountPath: {{ .Values.scratchMount.mountPath | quote }}
             {{- end }}
       volumes:
         - name: config
@@ -129,15 +135,15 @@ spec:
         - name: scratch
           {{- if .Values.scratchMount.existingClaim }}
           persistentVolumeClaim:
-            claimName: {{ .Values.scratchMount.existingClaim }}
+            claimName: {{ .Values.scratchMount.existingClaim | quote }}
           {{- else if .Values.scratchMount.hostPath }}
           hostPath:
-            path: {{ .Values.scratchMount.hostPath }}
-            type: {{ .Values.scratchMount.hostPathType | default "DirectoryOrCreate" }}
+            path: {{ .Values.scratchMount.hostPath | quote }}
+            type: {{ .Values.scratchMount.hostPathType | default "Directory" | quote }}
           {{- else }}
           emptyDir:
             {{- if .Values.scratchMount.sizeLimit }}
-            sizeLimit: {{ .Values.scratchMount.sizeLimit }}
+            sizeLimit: {{ .Values.scratchMount.sizeLimit | quote }}
             {{- else }}
             {}
             {{- end }}

@@ -224,6 +224,7 @@ impl DepotServer {
             state.config().scratch.clone(),
             state.metrics().clone(),
             state.last_scratch_reclaim_handle(),
+            state.scratch_reclaim_lock(),
         );
         let scratch_reclaim_fut = scratch_reclaimer.run(shutdown_rx);
 

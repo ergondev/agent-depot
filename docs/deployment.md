@@ -159,7 +159,7 @@ config:
     reclaimThresholdPct: 75
     softQuotaPct: 80
     defaultTtlSeconds: 86400
-    reclaimEnabled: true
+    reclaimEnabled: false
     reclaimIntervalSeconds: 60
   mcp:
     enabled: true

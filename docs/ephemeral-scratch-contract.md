@@ -54,8 +54,10 @@ Tools and agents must treat `/scratch/.EPHEMERAL_SCRATCH` as read-only runtime m
 
 ### Daemon Control & Metrics
 
+The background reclaim daemon is disabled by default (`reclaim_enabled = false`) and requires a regular (non-symlink) marker file (`.EPHEMERAL_SCRATCH` by default) in `mount_path` before deleting any entry.
+
 - `GET /v1/scratch/reclaim/status`: returns active thresholds, interval, and the latest reclaim report.
-- `POST /v1/scratch/reclaim`: triggers an immediate reclaim pass and returns its report.
+- `POST /v1/scratch/reclaim`: triggers an immediate reclaim pass and returns its report. Requires `reclaim_enabled = true` and a configured Bearer token with `admin` role or the `depot_scratch_reclaim` tool permission. Returns `409 Conflict` if another sweep is already running.
 - Prometheus/VictoriaMetrics telemetry on `/metrics`:
   - `agent_depot_scratch_used_bytes`
   - `agent_depot_scratch_quota_bytes`

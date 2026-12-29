@@ -2,33 +2,53 @@
 //! reclamation engine.
 //!
 //! Safety invariants:
-//! - Never deletes the configured marker file (default `.EPHEMERAL_SCRATCH`).
-//! - Never follows symlinks when computing sizes, mtimes, or removing entries.
-//! - Only enumerates and removes direct children of `config.mount_path`.
-//! - Uses atomic same-directory rename before recursive removal to avoid
-//!   exposing half-deleted directory trees to concurrent readers.
-//! - Bounds in-memory tracking via `max_tracked_entries`.
+//! - Disabled by default (`DEFAULT_SCRATCH_RECLAIM_ENABLED = false`).
+//! - Requires a valid regular marker file (default `.EPHEMERAL_SCRATCH`, not a
+//!   symlink) inside `config.mount_path` before deleting any entry.
+//! - Rejects root, empty, relative, and protected system/storage paths.
+//! - Never deletes the configured marker file or the reclaim lock file.
+//! - Never follows symlinks when computing sizes, ages, or removing entries.
+//! - Uses iterative (non-recursive) directory traversal and deletion so deeply
+//!   nested trees cannot overflow the stack.
+//! - Uses a cross-process lock file on the scratch root to prevent races across
+//!   overlapping pods on shared volumes.
+//! - Uses actual disk block usage (`st_blocks * 512`) and `(dev, ino)`
+//!   deduplication on Unix so sparse files and hard links cannot skew quotas.
+//! - Rechecks `(dev, ino)` and rolls back staging renames on partial failure.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::config::ScratchConfig;
-use crate::error::Result;
+use crate::error::{DepotError, Result};
+use crate::scratch::{SCRATCH_PROTECTED_MOUNTS, paths_overlap};
 
 /// Default whether background scratch reclamation is enabled.
-pub const DEFAULT_SCRATCH_RECLAIM_ENABLED: bool = true;
+/// Defaults to `false` (opt-in) because enabling it activates automatic deletion.
+pub const DEFAULT_SCRATCH_RECLAIM_ENABLED: bool = false;
 
 /// Default interval in seconds between background scratch reclaim sweeps.
 pub const DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS: u64 = 60;
 
 /// Hidden prefix used for atomic staging renames before deletion.
 pub const RECLAIM_STAGING_PREFIX: &str = ".agent-depot-reclaim-";
+
+/// Hidden lock file placed inside the scratch root during a sweep.
+pub const RECLAIM_LOCK_FILENAME: &str = ".agent-depot-reclaim.lock";
+
+/// Stale lock timeout after which a crashed holder's lock may be reclaimed.
+pub const RECLAIM_LOCK_STALE_SECONDS: u64 = 600;
 
 /// Maximum number of top-level scratch entries tracked in memory per pass.
 /// Keeps daemon memory bounded even on directories with millions of files.
@@ -40,7 +60,7 @@ static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScratchReclaimReport {
-    /// Whether the pass was skipped (e.g. mount path does not exist).
+    /// Whether the pass was skipped (e.g. mount path missing, marker missing, locked).
     pub skipped: bool,
     /// Optional reason when `skipped` is `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +75,7 @@ pub struct ScratchReclaimReport {
     pub used_bytes_before: u64,
     /// Total bytes remaining after eviction.
     pub used_bytes_after: u64,
-    /// Total top-level entries inspected (excluding marker file).
+    /// Total top-level entries inspected (excluding marker and lock files).
     pub entries_scanned: usize,
     /// Number of entries evicted because they exceeded `default_ttl_seconds`.
     pub evicted_ttl_entries: u64,
@@ -96,14 +116,86 @@ impl ScratchReclaimReport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn from_metadata(_meta: &fs::Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            dev: _meta.dev(),
+            #[cfg(unix)]
+            ino: _meta.ino(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ScratchEntry {
     name: OsString,
     path: PathBuf,
     size_bytes: u64,
-    last_modified: SystemTime,
+    last_activity: SystemTime,
     is_dir: bool,
     is_symlink: bool,
+    id: FileIdentity,
+}
+
+/// RAII guard for the advisory cross-process lock file inside `mount_path`.
+struct RootLockGuard {
+    path: PathBuf,
+}
+
+impl RootLockGuard {
+    fn try_acquire(root: &Path, now: SystemTime) -> Option<Self> {
+        let lock_path = root.join(RECLAIM_LOCK_FILENAME);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "pid={}", std::process::id());
+                Some(Self { path: lock_path })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Only clear lock file if it is clearly stale.
+                if let Ok(meta) = fs::symlink_metadata(&lock_path)
+                    && !meta.file_type().is_symlink()
+                {
+                    let age = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| now.duration_since(m).ok())
+                        .unwrap_or(Duration::ZERO);
+                    if age >= Duration::from_secs(RECLAIM_LOCK_STALE_SECONDS) {
+                        let _ = fs::remove_file(&lock_path);
+                        if let Ok(mut file) = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&lock_path)
+                        {
+                            let _ = writeln!(file, "pid={}", std::process::id());
+                            return Some(Self { path: lock_path });
+                        }
+                    }
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for RootLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Compute a percentage of `quota_bytes` without `u64` overflow.
@@ -111,9 +203,56 @@ pub fn threshold_bytes(quota_bytes: u64, pct: u8) -> u64 {
     ((quota_bytes as u128).saturating_mul(pct as u128) / 100) as u64
 }
 
+/// Validate that a scratch mount path is safe to use as an automatic deletion root.
+pub fn validate_scratch_reclaim_path(
+    mount_path: &Path,
+    protected_storage_dirs: &[&Path],
+) -> Result<()> {
+    let raw = mount_path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(DepotError::Config(
+            "scratch.mount_path must not be empty when reclaim_enabled is true".to_string(),
+        ));
+    }
+    if !mount_path.is_absolute() {
+        return Err(DepotError::Config(format!(
+            "scratch.mount_path '{raw}' must be an absolute path"
+        )));
+    }
+    if mount_path == Path::new("/") {
+        return Err(DepotError::Config(
+            "scratch.mount_path must not be '/'".to_string(),
+        ));
+    }
+    let normalized = crate::scratch::normalize_mount_path(&raw)?;
+    if normalized == "/" {
+        return Err(DepotError::Config(
+            "scratch.mount_path must not resolve to '/'".to_string(),
+        ));
+    }
+    for protected in SCRATCH_PROTECTED_MOUNTS {
+        if paths_overlap(&normalized, protected) {
+            return Err(DepotError::Config(format!(
+                "scratch.mount_path '{normalized}' overlaps protected mount '{protected}'"
+            )));
+        }
+    }
+    for storage_dir in protected_storage_dirs {
+        let dir_str = storage_dir.to_string_lossy();
+        if let Ok(norm_dir) = crate::scratch::normalize_mount_path(&dir_str)
+            && paths_overlap(&normalized, &norm_dir)
+        {
+            return Err(DepotError::Config(format!(
+                "scratch.mount_path '{normalized}' overlaps configured storage directory '{norm_dir}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Execute a single TTL + quota high-watermark reclamation pass on `config.mount_path`.
 pub fn reclaim_scratch(config: &ScratchConfig, now: SystemTime) -> Result<ScratchReclaimReport> {
-    reclaim_scratch_with_limit(config, now, DEFAULT_MAX_TRACKED_ENTRIES)
+    reclaim_scratch_with_options(config, now, DEFAULT_MAX_TRACKED_ENTRIES, None)
 }
 
 /// Execute a single reclamation pass with an explicit cap on tracked top-level entries.
@@ -121,6 +260,16 @@ pub fn reclaim_scratch_with_limit(
     config: &ScratchConfig,
     now: SystemTime,
     max_tracked_entries: usize,
+) -> Result<ScratchReclaimReport> {
+    reclaim_scratch_with_options(config, now, max_tracked_entries, None)
+}
+
+/// Execute a single reclamation pass with bounded tracking and optional cancellation flag.
+pub fn reclaim_scratch_with_options(
+    config: &ScratchConfig,
+    now: SystemTime,
+    max_tracked_entries: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ScratchReclaimReport> {
     let quota_bytes = config.default_quota_bytes;
     let reclaim_threshold_bytes = threshold_bytes(quota_bytes, config.reclaim_threshold_pct);
@@ -150,11 +299,43 @@ pub fn reclaim_scratch_with_limit(
         return Ok(report);
     }
 
+    // Require a valid regular marker file (never a symlink) before deleting anything.
     let marker_name = config.marker_filename.as_str();
+    let marker_path = root.join(marker_name);
+    match fs::symlink_metadata(&marker_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            report.skipped = true;
+            report.skip_reason = Some("marker_not_regular_file".to_string());
+            return Ok(report);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            report.skipped = true;
+            report.skip_reason = Some("marker_missing".to_string());
+            return Ok(report);
+        }
+        Err(err) => return Err(err.into()),
+    }
+
+    // Cross-process lock so overlapping pods on a shared volume never race.
+    let Some(_lock_guard) = RootLockGuard::try_acquire(root, now) else {
+        report.skipped = true;
+        report.skip_reason = Some("locked".to_string());
+        return Ok(report);
+    };
+
     let mut entries = Vec::new();
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut used_bytes: u64 = 0;
 
     for item in fs::read_dir(root)? {
+        if is_cancelled(cancel) {
+            report.skipped = true;
+            report.skip_reason = Some("cancelled".to_string());
+            report.used_bytes_after = used_bytes;
+            return Ok(report);
+        }
+
         let dir_entry = match item {
             Ok(e) => e,
             Err(err) => {
@@ -171,22 +352,48 @@ pub fn reclaim_scratch_with_limit(
 
         let name_lossy = name.to_string_lossy();
 
-        // Never delete the ephemeral scratch marker file (or symlink with its name).
-        if name_lossy == marker_name {
+        // Never delete the marker file or our own lock file.
+        if name_lossy == marker_name || name_lossy == RECLAIM_LOCK_FILENAME {
             continue;
         }
 
         let path = root.join(&name);
 
-        // Clean up any leftover staging entries from a previously interrupted pass.
+        // Clean up leftover staging entries; if removal fails, count their bytes as used.
         if name_lossy.starts_with(RECLAIM_STAGING_PREFIX) {
-            match remove_staged_path(&path) {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to stat staging entry");
+                    report.errors += 1;
+                    continue;
+                }
+            };
+            let is_symlink = meta.file_type().is_symlink();
+            let is_dir = meta.file_type().is_dir() && !is_symlink;
+            let (staging_bytes, _) = if is_dir {
+                measure_dir_no_follow(
+                    &path,
+                    UNIX_EPOCH,
+                    now,
+                    &mut seen_inodes,
+                    max_tracked_entries,
+                )
+            } else {
+                (
+                    entry_disk_bytes(&meta, &mut seen_inodes, max_tracked_entries),
+                    UNIX_EPOCH,
+                )
+            };
+            match remove_staged_path_iterative(&path, cancel) {
                 Ok(()) => {
                     report.cleaned_staging_entries += 1;
                 }
                 Err(err) => {
                     warn!(path = %path.display(), error = %err, "failed to clean staging scratch entry");
                     report.errors += 1;
+                    used_bytes = used_bytes.saturating_add(staging_bytes);
                 }
             }
             continue;
@@ -205,12 +412,22 @@ pub fn reclaim_scratch_with_limit(
         let ft = meta.file_type();
         let is_symlink = ft.is_symlink();
         let is_dir = ft.is_dir() && !is_symlink;
-        let base_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let base_activity = entry_activity_time(&meta, now);
+        let id = FileIdentity::from_metadata(&meta);
 
-        let (size_bytes, last_modified) = if is_dir {
-            measure_dir_no_follow(&path, base_mtime)
+        let (size_bytes, last_activity) = if is_dir {
+            measure_dir_no_follow(
+                &path,
+                base_activity,
+                now,
+                &mut seen_inodes,
+                max_tracked_entries,
+            )
         } else {
-            (meta.len(), base_mtime)
+            (
+                entry_disk_bytes(&meta, &mut seen_inodes, max_tracked_entries),
+                base_activity,
+            )
         };
 
         used_bytes = used_bytes.saturating_add(size_bytes);
@@ -221,9 +438,10 @@ pub fn reclaim_scratch_with_limit(
                 name,
                 path,
                 size_bytes,
-                last_modified,
+                last_activity,
                 is_dir,
                 is_symlink,
+                id,
             });
         } else {
             report.truncated = true;
@@ -234,8 +452,8 @@ pub fn reclaim_scratch_with_limit(
 
     // Sort oldest-first, tie-breaking deterministically by entry name.
     entries.sort_by(|a, b| {
-        a.last_modified
-            .cmp(&b.last_modified)
+        a.last_activity
+            .cmp(&b.last_activity)
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -248,12 +466,15 @@ pub fn reclaim_scratch_with_limit(
     // Phase 1: TTL expiration (evict entries older than default_ttl_seconds).
     let mut remaining = Vec::with_capacity(entries.len());
     for entry in entries {
+        if is_cancelled(cancel) {
+            break;
+        }
         let expired = ttl_cutoff
-            .map(|cutoff| entry.last_modified < cutoff)
+            .map(|cutoff| entry.last_activity < cutoff)
             .unwrap_or(false);
         if expired {
-            match remove_entry_atomically(root, &entry) {
-                Ok(()) => {
+            match remove_entry_atomically(root, &entry, cancel) {
+                Ok(RemoveOutcome::Removed) | Ok(RemoveOutcome::AlreadyGone) => {
                     used_bytes = used_bytes.saturating_sub(entry.size_bytes);
                     report.evicted_ttl_entries += 1;
                     report.evicted_ttl_bytes =
@@ -263,6 +484,13 @@ pub fn reclaim_scratch_with_limit(
                         size_bytes = entry.size_bytes,
                         "evicted expired scratch entry"
                     );
+                }
+                Ok(RemoveOutcome::Replaced) => {
+                    debug!(
+                        entry = %entry.name.to_string_lossy(),
+                        "skipped expired scratch entry because it changed during scan"
+                    );
+                    remaining.push(entry);
                 }
                 Err(err) => {
                     warn!(
@@ -280,13 +508,13 @@ pub fn reclaim_scratch_with_limit(
     }
 
     // Phase 2: Quota high-watermark eviction (evict oldest-first until below reclaim_threshold_pct).
-    if quota_bytes > 0 && used_bytes >= reclaim_threshold_bytes {
+    if quota_bytes > 0 && reclaim_threshold_bytes > 0 && used_bytes >= reclaim_threshold_bytes {
         for entry in remaining {
-            if used_bytes < reclaim_threshold_bytes {
+            if is_cancelled(cancel) || used_bytes < reclaim_threshold_bytes {
                 break;
             }
-            match remove_entry_atomically(root, &entry) {
-                Ok(()) => {
+            match remove_entry_atomically(root, &entry, cancel) {
+                Ok(RemoveOutcome::Removed) | Ok(RemoveOutcome::AlreadyGone) => {
                     used_bytes = used_bytes.saturating_sub(entry.size_bytes);
                     report.evicted_quota_entries += 1;
                     report.evicted_quota_bytes =
@@ -297,6 +525,12 @@ pub fn reclaim_scratch_with_limit(
                         remaining_bytes = used_bytes,
                         threshold_bytes = reclaim_threshold_bytes,
                         "evicted scratch entry under quota pressure"
+                    );
+                }
+                Ok(RemoveOutcome::Replaced) => {
+                    debug!(
+                        entry = %entry.name.to_string_lossy(),
+                        "skipped scratch entry under quota pressure because it changed during scan"
                     );
                 }
                 Err(err) => {
@@ -317,16 +551,81 @@ pub fn reclaim_scratch_with_limit(
     Ok(report)
 }
 
+enum RemoveOutcome {
+    Removed,
+    AlreadyGone,
+    Replaced,
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
 fn is_safe_child_name(name: &OsString) -> bool {
     let mut comps = Path::new(name).components();
     matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
 }
 
-/// Recursively measure regular/symlink byte size and latest mtime without following symlinks.
+/// Compute disk bytes allocated to `meta`, deduplicating hard links by `(dev, ino)` on Unix.
+/// Uses `st_blocks * 512` on Unix so sparse files cannot inflate usage counts.
+fn entry_disk_bytes(
+    meta: &fs::Metadata,
+    seen_inodes: &mut HashSet<(u64, u64)>,
+    max_inodes: usize,
+) -> u64 {
+    #[cfg(unix)]
+    {
+        if meta.nlink() > 1 {
+            let key = (meta.dev(), meta.ino());
+            if seen_inodes.len() < max_inodes && !seen_inodes.insert(key) {
+                return 0;
+            }
+        }
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (seen_inodes, max_inodes);
+        meta.len()
+    }
+}
+
+/// Compute last activity timestamp for `meta`, using `max(mtime, ctime)` clamped to `now`
+/// so neither backdated `tar -x` mtimes nor future mtimes can defeat TTL/eviction ordering.
+fn entry_activity_time(meta: &fs::Metadata, now: SystemTime) -> SystemTime {
+    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+    #[cfg(unix)]
+    let ts = {
+        let ctime_secs = meta.ctime();
+        let ctime = if ctime_secs >= 0 {
+            UNIX_EPOCH
+                .checked_add(Duration::new(
+                    ctime_secs as u64,
+                    meta.ctime_nsec().max(0) as u32,
+                ))
+                .unwrap_or(UNIX_EPOCH)
+        } else {
+            UNIX_EPOCH
+        };
+        std::cmp::max(mtime, ctime)
+    };
+    #[cfg(not(unix))]
+    let ts = mtime;
+
+    std::cmp::min(ts, now)
+}
+
+/// Recursively measure allocated bytes and latest activity without following symlinks.
 /// Uses an explicit stack so deeply nested directories cannot overflow the call stack.
-fn measure_dir_no_follow(dir: &Path, initial_mtime: SystemTime) -> (u64, SystemTime) {
+fn measure_dir_no_follow(
+    dir: &Path,
+    initial_activity: SystemTime,
+    now: SystemTime,
+    seen_inodes: &mut HashSet<(u64, u64)>,
+    max_inodes: usize,
+) -> (u64, SystemTime) {
     let mut total_bytes: u64 = 0;
-    let mut newest_mtime = initial_mtime;
+    let mut newest_activity = initial_activity;
     let mut stack = vec![dir.to_path_buf()];
 
     while let Some(current) = stack.pop() {
@@ -338,46 +637,167 @@ fn measure_dir_no_follow(dir: &Path, initial_mtime: SystemTime) -> (u64, SystemT
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if let Ok(mtime) = meta.modified()
-                && mtime > newest_mtime
-            {
-                newest_mtime = mtime;
+            let activity = entry_activity_time(&meta, now);
+            if activity > newest_activity {
+                newest_activity = activity;
             }
             let ft = meta.file_type();
             if ft.is_symlink() {
-                total_bytes = total_bytes.saturating_add(meta.len());
+                total_bytes =
+                    total_bytes.saturating_add(entry_disk_bytes(&meta, seen_inodes, max_inodes));
             } else if ft.is_dir() {
                 stack.push(path);
             } else {
-                total_bytes = total_bytes.saturating_add(meta.len());
+                total_bytes =
+                    total_bytes.saturating_add(entry_disk_bytes(&meta, seen_inodes, max_inodes));
             }
         }
     }
 
-    (total_bytes, newest_mtime)
+    (total_bytes, newest_activity)
 }
 
-/// Rename `entry` to a hidden same-directory staging path before removing it,
-/// so concurrent readers never observe a half-deleted directory tree.
-fn remove_entry_atomically(root: &Path, entry: &ScratchEntry) -> std::io::Result<()> {
+/// Recheck `(dev, ino)` before removal, then atomically rename directories to a hidden
+/// staging path and delete them iteratively (never recursively, never following symlinks).
+/// On partial removal failure, attempts to roll the staging rename back to its original path.
+fn remove_entry_atomically(
+    root: &Path,
+    entry: &ScratchEntry,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<RemoveOutcome> {
+    let current_meta = match fs::symlink_metadata(&entry.path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RemoveOutcome::AlreadyGone);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if FileIdentity::from_metadata(&current_meta) != entry.id {
+        return Ok(RemoveOutcome::Replaced);
+    }
+
     if entry.is_symlink || !entry.is_dir {
-        return fs::remove_file(&entry.path);
+        return match fs::remove_file(&entry.path) {
+            Ok(()) => Ok(RemoveOutcome::Removed),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(RemoveOutcome::AlreadyGone)
+            }
+            Err(err) => Err(err),
+        };
     }
 
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging_name = format!("{RECLAIM_STAGING_PREFIX}{}-{seq}", std::process::id());
     let staging_path = root.join(staging_name);
 
-    fs::rename(&entry.path, &staging_path)?;
-    fs::remove_dir_all(&staging_path)
+    match fs::rename(&entry.path, &staging_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RemoveOutcome::AlreadyGone);
+        }
+        Err(err) => return Err(err),
+    }
+
+    if let Err(err) = remove_dir_iterative_no_follow(&staging_path, cancel) {
+        // Attempt rollback so a partial failure (e.g. undeletable inner dir) doesn't hide live data.
+        if fs::symlink_metadata(&entry.path).is_err() {
+            let _ = fs::rename(&staging_path, &entry.path);
+        }
+        return Err(err);
+    }
+
+    Ok(RemoveOutcome::Removed)
 }
 
-fn remove_staged_path(path: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+fn remove_staged_path_iterative(path: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         fs::remove_file(path)
     } else {
-        fs::remove_dir_all(path)
+        remove_dir_iterative_no_follow(path, cancel)
+    }
+}
+
+/// Iteratively remove a directory tree without recursion and without following symlinks.
+/// Safe against deeply nested directories that would stack-overflow `fs::remove_dir_all`.
+fn remove_dir_iterative_no_follow(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<()> {
+    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    let mut first_err: Option<std::io::Error> = None;
+
+    while let Some((dir, visited)) = stack.pop() {
+        if is_cancelled(cancel) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "scratch reclaim cancelled",
+            ));
+        }
+
+        if visited {
+            if let Err(err) = fs::remove_dir(&dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            continue;
+        }
+
+        let read_dir = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+        };
+
+        stack.push((dir.clone(), true));
+
+        for item in read_dir {
+            let entry = match item {
+                Ok(e) => e,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
+                if let Err(err) = fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            } else {
+                stack.push((path, false));
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -385,8 +805,6 @@ fn remove_staged_path(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::Write;
-    use std::time::UNIX_EPOCH;
 
     struct TestDir(PathBuf);
 
@@ -413,18 +831,20 @@ mod tests {
         }
     }
 
-    fn write_sized_file(path: &Path, size: usize) {
-        let mut f = File::create(path).expect("create file");
-        f.write_all(&vec![b'x'; size]).expect("write file");
+    fn write_marker(dir: &Path) -> PathBuf {
+        let p = dir.join(".EPHEMERAL_SCRATCH");
+        let mut f = File::create(&p).expect("create marker");
+        f.write_all(b"{}").expect("write marker");
+        p
     }
 
-    fn set_mtime(path: &Path, mtime: SystemTime) {
-        // Use filetime via std::fs::File::set_modified (stable since Rust 1.75).
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("open for set_modified");
-        f.set_modified(mtime).expect("set_modified");
+    fn write_sized_file(path: &Path, size: usize) -> u64 {
+        let mut f = File::create(path).expect("create file");
+        f.write_all(&vec![b'x'; size]).expect("write file");
+        f.sync_all().expect("sync file");
+        let meta = fs::symlink_metadata(path).expect("stat file");
+        let mut dummy = HashSet::new();
+        entry_disk_bytes(&meta, &mut dummy, 10)
     }
 
     fn base_config(dir: &Path, quota: u64, ttl: u64) -> ScratchConfig {
@@ -452,74 +872,105 @@ mod tests {
     }
 
     #[test]
+    fn skips_when_marker_missing_or_symlink() {
+        let tmp = TestDir::new("no-marker");
+        let f = tmp.path().join("keep.bin");
+        write_sized_file(&f, 4096);
+        let cfg = base_config(tmp.path(), 4096, 1);
+        let now = SystemTime::now() + Duration::from_secs(100);
+
+        let report = reclaim_scratch(&cfg, now).expect("reclaim");
+        assert!(report.skipped);
+        assert_eq!(report.skip_reason.as_deref(), Some("marker_missing"));
+        assert!(f.exists());
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target");
+            File::create(&target).expect("create target");
+            std::os::unix::fs::symlink(&target, tmp.path().join(".EPHEMERAL_SCRATCH"))
+                .expect("symlink marker");
+            let report = reclaim_scratch(&cfg, now).expect("reclaim");
+            assert!(report.skipped);
+            assert_eq!(
+                report.skip_reason.as_deref(),
+                Some("marker_not_regular_file")
+            );
+            assert!(f.exists());
+        }
+    }
+
+    #[test]
+    fn validate_scratch_reclaim_path_rejects_unsafe_paths() {
+        let data = Path::new("/var/lib/agent-depot");
+        assert!(validate_scratch_reclaim_path(Path::new("/"), &[data]).is_err());
+        assert!(validate_scratch_reclaim_path(Path::new(""), &[data]).is_err());
+        assert!(validate_scratch_reclaim_path(Path::new("scratch"), &[data]).is_err());
+        assert!(validate_scratch_reclaim_path(Path::new("/etc"), &[data]).is_err());
+        assert!(validate_scratch_reclaim_path(Path::new("/workspace/sub"), &[data]).is_err());
+        assert!(
+            validate_scratch_reclaim_path(Path::new("/var/lib/agent-depot/sub"), &[data]).is_err()
+        );
+        assert!(validate_scratch_reclaim_path(Path::new("/scratch"), &[data]).is_ok());
+    }
+
+    #[test]
     fn below_threshold_and_not_expired_evicts_nothing() {
         let tmp = TestDir::new("below");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        write_sized_file(&tmp.path().join(".EPHEMERAL_SCRATCH"), 100);
+        let marker = write_marker(tmp.path());
         let f = tmp.path().join("fresh.bin");
-        write_sized_file(&f, 500);
-        set_mtime(&f, now - Duration::from_secs(10));
+        let used = write_sized_file(&f, 4096);
 
-        let cfg = base_config(tmp.path(), 1000, 3600);
-        let report = reclaim_scratch(&cfg, now).expect("reclaim");
+        let quota = used * 2; // 50% < 75%
+        let cfg = base_config(tmp.path(), quota, 3600);
+        let report = reclaim_scratch(&cfg, SystemTime::now()).expect("reclaim");
         assert!(!report.skipped);
-        assert_eq!(report.used_bytes_before, 500);
-        assert_eq!(report.used_bytes_after, 500);
+        assert_eq!(report.used_bytes_before, used);
+        assert_eq!(report.used_bytes_after, used);
         assert_eq!(report.total_evicted_entries(), 0);
         assert!(!report.soft_quota_exceeded);
-        assert!(tmp.path().join(".EPHEMERAL_SCRATCH").exists());
+        assert!(marker.exists());
         assert!(f.exists());
     }
 
     #[test]
     fn evicts_expired_ttl_entries_and_preserves_marker() {
         let tmp = TestDir::new("ttl");
-        let now = UNIX_EPOCH + Duration::from_secs(100_000);
-
-        let marker = tmp.path().join(".EPHEMERAL_SCRATCH");
-        write_sized_file(&marker, 200);
-        set_mtime(&marker, now - Duration::from_secs(90_000));
-
+        let marker = write_marker(tmp.path());
         let old = tmp.path().join("old.bin");
-        write_sized_file(&old, 100);
-        set_mtime(&old, now - Duration::from_secs(90_000));
+        let bytes = write_sized_file(&old, 4096);
 
-        let fresh = tmp.path().join("fresh.bin");
-        write_sized_file(&fresh, 100);
-        set_mtime(&fresh, now - Duration::from_secs(100));
-
-        let cfg = base_config(tmp.path(), 10_000, 86_400);
+        let now = SystemTime::now() + Duration::from_secs(90_000);
+        let cfg = base_config(tmp.path(), bytes * 100, 86_400);
         let report = reclaim_scratch(&cfg, now).expect("reclaim");
         assert_eq!(report.evicted_ttl_entries, 1);
-        assert_eq!(report.evicted_ttl_bytes, 100);
+        assert_eq!(report.evicted_ttl_bytes, bytes);
         assert_eq!(report.evicted_quota_entries, 0);
         assert!(!old.exists());
-        assert!(fresh.exists());
         assert!(marker.exists());
     }
 
     #[test]
     fn evicts_oldest_entries_at_75_pct_quota_watermark() {
         let tmp = TestDir::new("quota");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
+        let marker = write_marker(tmp.path());
 
-        // Quota = 1000, threshold = 750. 4 files x 250 = 1000 (100%).
-        // Expect 2 oldest evicted so remaining = 500 (< 750).
-        for (idx, name) in ["a", "b", "c", "d"].iter().enumerate() {
+        let mut per_file = 0;
+        for name in ["a", "b", "c", "d"] {
             let p = tmp.path().join(name);
-            write_sized_file(&p, 250);
-            set_mtime(&p, now - Duration::from_secs((4 - idx as u64) * 10));
+            per_file = write_sized_file(&p, 4096);
+            std::thread::sleep(Duration::from_millis(15));
         }
-        let marker = tmp.path().join(".EPHEMERAL_SCRATCH");
-        write_sized_file(&marker, 50);
 
-        let cfg = base_config(tmp.path(), 1000, 86_400);
-        let report = reclaim_scratch(&cfg, now).expect("reclaim");
-        assert_eq!(report.used_bytes_before, 1000);
+        // Quota = 4 * per_file -> 75% threshold = 3 * per_file.
+        // Evicting 2 oldest leaves 2 * per_file (50% < 75%).
+        let quota = per_file * 4;
+        let cfg = base_config(tmp.path(), quota, 86_400);
+        let report = reclaim_scratch(&cfg, SystemTime::now()).expect("reclaim");
+        assert_eq!(report.used_bytes_before, per_file * 4);
         assert_eq!(report.evicted_ttl_entries, 0);
         assert_eq!(report.evicted_quota_entries, 2);
-        assert_eq!(report.evicted_quota_bytes, 500);
-        assert_eq!(report.used_bytes_after, 500);
+        assert_eq!(report.used_bytes_after, per_file * 2);
         assert!(!report.soft_quota_exceeded);
 
         assert!(!tmp.path().join("a").exists());
@@ -533,16 +984,16 @@ mod tests {
     #[test]
     fn does_not_follow_symlinks_when_evicting() {
         let tmp = TestDir::new("symlink");
+        write_marker(tmp.path());
         let outside = TestDir::new("symlink-outside");
         let secret = outside.path().join("keep.txt");
-        write_sized_file(&secret, 50);
+        write_sized_file(&secret, 64);
 
         let link = tmp.path().join("link-to-outside");
         std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
 
-        // Trigger TTL=1s expiration against future `now`.
         let now = SystemTime::now() + Duration::from_secs(10);
-        let cfg = base_config(tmp.path(), 1000, 1);
+        let cfg = base_config(tmp.path(), 4096 * 10, 1);
         let report = reclaim_scratch(&cfg, now).expect("reclaim");
 
         assert_eq!(report.evicted_ttl_entries, 1);
@@ -551,27 +1002,42 @@ mod tests {
     }
 
     #[test]
+    fn removes_deeply_nested_directory_without_stack_overflow() {
+        let tmp = TestDir::new("deep");
+        write_marker(tmp.path());
+        let root_dir = tmp.path().join("deep-tree");
+        let mut cur = root_dir.clone();
+        // Depth 512 stays under Linux PATH_MAX (4096) while exercising iterative removal.
+        for _ in 0..512 {
+            cur.push("a");
+        }
+        fs::create_dir_all(&cur).expect("create deep tree");
+        let res = remove_dir_iterative_no_follow(&root_dir, None);
+        assert!(res.is_ok(), "iterative delete failed: {res:?}");
+        assert!(!root_dir.exists());
+    }
+
+    #[test]
     fn cleans_stale_staging_entries_and_evicts_directories() {
         let tmp = TestDir::new("staging");
+        write_marker(tmp.path());
 
         let stale_staging = tmp.path().join(format!("{RECLAIM_STAGING_PREFIX}999-0"));
         fs::create_dir_all(&stale_staging).expect("mkdir staging");
-        write_sized_file(&stale_staging.join("leftover"), 10);
+        write_sized_file(&stale_staging.join("leftover"), 64);
 
         let task_dir = tmp.path().join("task-old");
         fs::create_dir_all(&task_dir).expect("mkdir task");
-        let inner = task_dir.join("artifact.bin");
-        write_sized_file(&inner, 300);
+        let bytes = write_sized_file(&task_dir.join("artifact.bin"), 4096);
 
-        // Advance `now` past the TTL so both the directory and its inner file are expired.
         let now = SystemTime::now() + Duration::from_secs(90_000);
-        let cfg = base_config(tmp.path(), 10_000, 86_400);
+        let cfg = base_config(tmp.path(), bytes * 100, 86_400);
         let report = reclaim_scratch(&cfg, now).expect("reclaim");
 
         assert_eq!(report.cleaned_staging_entries, 1);
         assert!(!stale_staging.exists());
         assert_eq!(report.evicted_ttl_entries, 1);
-        assert_eq!(report.evicted_ttl_bytes, 300);
+        assert_eq!(report.evicted_ttl_bytes, bytes);
         assert!(!task_dir.exists());
     }
 

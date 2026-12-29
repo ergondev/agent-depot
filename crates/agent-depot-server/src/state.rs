@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use agent_depot::{
     ArtefactManager, BackupManager, BundleManager, CargoSparseCache, Config, ExternalMountRegistry,
@@ -47,6 +47,7 @@ struct AppStateInner {
     external_mounts: ExternalMountRegistry,
     filedeck_client: Option<FileDeckClient>,
     last_scratch_reclaim_report: Arc<RwLock<Option<ScratchReclaimReport>>>,
+    scratch_reclaim_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -158,6 +159,7 @@ impl AppState {
                 external_mounts,
                 filedeck_client,
                 last_scratch_reclaim_report: Arc::new(RwLock::new(None)),
+                scratch_reclaim_lock: Arc::new(Mutex::new(())),
             }),
         })
     }
@@ -286,6 +288,11 @@ impl AppState {
     /// Record the latest scratch reclamation pass report.
     pub async fn set_last_scratch_reclaim_report(&self, report: ScratchReclaimReport) {
         *self.inner.last_scratch_reclaim_report.write().await = Some(report);
+    }
+
+    /// Clone the single-flight lock coordinating scheduled and manual scratch sweeps.
+    pub fn scratch_reclaim_lock(&self) -> Arc<Mutex<()>> {
+        self.inner.scratch_reclaim_lock.clone()
     }
 
     /// Build a point-in-time [`NodeStatus`] snapshot.

@@ -131,8 +131,9 @@ pub use scratch::{
 };
 pub use scratch_reclaim::{
     DEFAULT_MAX_TRACKED_ENTRIES, DEFAULT_SCRATCH_RECLAIM_ENABLED,
-    DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS, RECLAIM_STAGING_PREFIX, ScratchReclaimReport,
-    reclaim_scratch, reclaim_scratch_with_limit, threshold_bytes,
+    DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS, RECLAIM_LOCK_FILENAME, RECLAIM_LOCK_STALE_SECONDS,
+    RECLAIM_STAGING_PREFIX, ScratchReclaimReport, reclaim_scratch, reclaim_scratch_with_limit,
+    reclaim_scratch_with_options, threshold_bytes, validate_scratch_reclaim_path,
 };
 pub use traits::CacheBackend;
 pub use worktrees::{

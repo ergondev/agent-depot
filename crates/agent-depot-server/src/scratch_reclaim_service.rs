@@ -2,16 +2,21 @@
 //! status/manual-trigger endpoints for `/scratch`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use agent_depot::{ScratchConfig, ScratchReclaimReport, reclaim_scratch};
+use agent_depot::{
+    McpRole, ScratchConfig, ScratchReclaimReport, extract_bearer_token,
+    reclaim_scratch_with_options,
+};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, watch};
+use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{debug, info, warn};
 
 use crate::metrics::Metrics;
@@ -65,10 +70,76 @@ async fn get_scratch_reclaim_status_http(State(state): State<AppState>) -> impl 
     )
 }
 
-async fn trigger_scratch_reclaim_http(State(state): State<AppState>) -> Response {
+fn is_authorized_for_reclaim(state: &AppState, headers: &HeaderMap) -> bool {
+    let auth_header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let Some(token) = extract_bearer_token(auth_header) else {
+        return false;
+    };
+    let token_bytes = token.as_bytes();
+    state.config().mcp.tokens.iter().any(|policy| {
+        let matched = bool::from(policy.token.as_bytes().ct_eq(token_bytes));
+        let permitted = policy.role == McpRole::Admin
+            || policy
+                .allowed_tools
+                .iter()
+                .any(|t| t == "*" || t == "depot_scratch_reclaim");
+        matched && permitted
+    })
+}
+
+async fn trigger_scratch_reclaim_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config().scratch.reclaim_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "scratch reclamation is disabled (scratch.reclaim_enabled = false)"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    if state.config().mcp.tokens.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "manual scratch reclamation requires configured bearer token policies"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    if !is_authorized_for_reclaim(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                error: "unauthorized: valid admin or depot_scratch_reclaim bearer token required"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let lock = state.scratch_reclaim_lock();
+    let Ok(_guard) = lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: "a scratch reclamation sweep is already in progress".to_string(),
+            }),
+        )
+            .into_response();
+    };
+
     let cfg = state.config().scratch.clone();
     let metrics = state.metrics().clone();
-    match run_reclaim_blocking(cfg, metrics, "manual").await {
+    match run_reclaim_blocking(cfg, metrics, "manual", None).await {
         Ok(report) => {
             state.set_last_scratch_reclaim_report(report.clone()).await;
             (StatusCode::OK, Json(report)).into_response()
@@ -89,6 +160,7 @@ pub struct ScratchReclaimScheduler {
     config: ScratchConfig,
     metrics: Metrics,
     last_report: Arc<RwLock<Option<ScratchReclaimReport>>>,
+    single_flight: Arc<Mutex<()>>,
 }
 
 impl ScratchReclaimScheduler {
@@ -97,11 +169,13 @@ impl ScratchReclaimScheduler {
         config: ScratchConfig,
         metrics: Metrics,
         last_report: Arc<RwLock<Option<ScratchReclaimReport>>>,
+        single_flight: Arc<Mutex<()>>,
     ) -> Self {
         Self {
             config,
             metrics,
             last_report,
+            single_flight,
         }
     }
 
@@ -113,6 +187,7 @@ impl ScratchReclaimScheduler {
             return;
         }
 
+        let cancel = Arc::new(AtomicBool::new(false));
         let interval = Duration::from_secs(self.config.reclaim_interval_seconds.max(1));
         info!(
             mount_path = %self.config.mount_path.display(),
@@ -125,13 +200,14 @@ impl ScratchReclaimScheduler {
         );
 
         // Perform an initial sweep at startup so stale entries are cleared promptly.
-        self.run_once().await;
+        self.run_once(cancel.clone()).await;
 
         let timer = tokio::time::sleep(interval);
         tokio::pin!(timer);
 
         loop {
             if *shutdown_rx.borrow() {
+                cancel.store(true, Ordering::Relaxed);
                 break;
             }
 
@@ -140,11 +216,12 @@ impl ScratchReclaimScheduler {
 
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
+                        cancel.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
                 () = &mut timer => {
-                    self.run_once().await;
+                    self.run_once(cancel.clone()).await;
                     timer.as_mut().reset(tokio::time::Instant::now() + interval);
                 }
             }
@@ -153,9 +230,19 @@ impl ScratchReclaimScheduler {
         info!("background scratch reclaim daemon stopped cleanly");
     }
 
-    async fn run_once(&self) {
-        if let Ok(report) =
-            run_reclaim_blocking(self.config.clone(), self.metrics.clone(), "scheduled").await
+    async fn run_once(&self, cancel: Arc<AtomicBool>) {
+        let Ok(_guard) = self.single_flight.try_lock() else {
+            debug!("skipping scheduled scratch reclaim pass because another sweep is running");
+            self.metrics.record_scratch_reclaim_run("scheduled", "busy");
+            return;
+        };
+        if let Ok(report) = run_reclaim_blocking(
+            self.config.clone(),
+            self.metrics.clone(),
+            "scheduled",
+            Some(cancel),
+        )
+        .await
         {
             *self.last_report.write().await = Some(report);
         }
@@ -166,13 +253,19 @@ async fn run_reclaim_blocking(
     config: ScratchConfig,
     metrics: Metrics,
     trigger: &'static str,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> agent_depot::Result<ScratchReclaimReport> {
     let mount_path = config.mount_path.display().to_string();
-    let res = tokio::task::spawn_blocking(move || reclaim_scratch(&config, SystemTime::now()))
-        .await
-        .map_err(|e| {
-            agent_depot::DepotError::Internal(format!("scratch reclaim task failed: {e}"))
-        })?;
+    let res = tokio::task::spawn_blocking(move || {
+        reclaim_scratch_with_options(
+            &config,
+            SystemTime::now(),
+            agent_depot::DEFAULT_MAX_TRACKED_ENTRIES,
+            cancel.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| agent_depot::DepotError::Internal(format!("scratch reclaim task failed: {e}")))?;
 
     match res {
         Ok(report) => {

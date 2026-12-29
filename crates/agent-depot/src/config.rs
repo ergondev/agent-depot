@@ -19,7 +19,8 @@ use crate::scratch::{
     DEFAULT_SCRATCH_TTL_SECONDS, validate_marker_filename, validate_scratch_thresholds,
 };
 use crate::scratch_reclaim::{
-    DEFAULT_SCRATCH_RECLAIM_ENABLED, DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS,
+    DEFAULT_SCRATCH_RECLAIM_ENABLED, DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS, threshold_bytes,
+    validate_scratch_reclaim_path,
 };
 
 /// Top-level `agent-depot` configuration.
@@ -1057,6 +1058,29 @@ impl Config {
         .map_err(|e| DepotError::Config(e.to_string()))?;
         validate_marker_filename(&self.scratch.marker_filename)
             .map_err(|e| DepotError::Config(e.to_string()))?;
+        if self.scratch.reclaim_enabled {
+            validate_scratch_reclaim_path(
+                &self.scratch.mount_path,
+                &[
+                    &self.storage.data_dir,
+                    &self.storage.mirrors_dir,
+                    &self.storage.worktrees_dir,
+                    &self.storage.icons_dir,
+                    &self.storage.cache_dir,
+                ],
+            )?;
+            if self.scratch.default_quota_bytes > 0
+                && threshold_bytes(
+                    self.scratch.default_quota_bytes,
+                    self.scratch.reclaim_threshold_pct,
+                ) == 0
+            {
+                return Err(DepotError::Config(
+                    "scratch reclaim threshold resolves to 0 bytes; increase default_quota_bytes or reclaim_threshold_pct"
+                        .to_string(),
+                ));
+            }
+        }
         for forge in &self.forges {
             if forge.name.trim().is_empty() {
                 return Err(DepotError::Config(

@@ -149,9 +149,9 @@ data:
     default_quota_bytes = {{ printf "%.0f" (float64 .Values.config.scratch.defaultQuotaBytes) }}
     reclaim_threshold_pct = {{ .Values.config.scratch.reclaimThresholdPct }}
     soft_quota_pct = {{ .Values.config.scratch.softQuotaPct }}
-    default_ttl_seconds = {{ .Values.config.scratch.defaultTtlSeconds }}
+    default_ttl_seconds = {{ printf "%.0f" (float64 .Values.config.scratch.defaultTtlSeconds) }}
     reclaim_enabled = {{ .Values.config.scratch.reclaimEnabled }}
-    reclaim_interval_seconds = {{ .Values.config.scratch.reclaimIntervalSeconds }}
+    reclaim_interval_seconds = {{ printf "%.0f" (float64 .Values.config.scratch.reclaimIntervalSeconds) }}
 
     [mcp]
     enabled = {{ .Values.config.mcp.enabled }}
