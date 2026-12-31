@@ -230,25 +230,30 @@ impl DepotServer {
         );
         let scratch_reclaim_fut = scratch_reclaimer.run(shutdown_rx);
 
-        match state.turn_commits().recover_torn_commits().await {
-            Ok(report) => {
-                if !report.quarantined.is_empty() || !report.integrity_issues.is_empty() {
-                    warn!(
-                        quarantined = report.quarantined.len(),
-                        verified_heads = report.verified_heads,
-                        integrity_issues = report.integrity_issues.len(),
-                        "startup turn-commit recovery quarantined torn staging entries or flagged anomalies"
-                    );
-                } else {
-                    debug!(
-                        verified_heads = report.verified_heads,
-                        "startup turn-commit recovery complete"
-                    );
-                }
-            }
+        let report = match state.turn_commits().recover_torn_commits().await {
+            Ok(report) => report,
             Err(err) => {
-                warn!(error = %err, "startup turn-commit recovery failed");
+                warn!(
+                    error = %err,
+                    "startup turn-commit recovery failed; aborting startup (fail closed)"
+                );
+                state.set_ready(false);
+                coordinator.abort();
+                return Err(err);
             }
+        };
+        if !report.quarantined.is_empty() || !report.integrity_issues.is_empty() {
+            warn!(
+                quarantined = report.quarantined.len(),
+                verified_heads = report.verified_heads,
+                integrity_issues = report.integrity_issues.len(),
+                "startup turn-commit recovery quarantined torn staging entries or flagged anomalies"
+            );
+        } else {
+            debug!(
+                verified_heads = report.verified_heads,
+                "startup turn-commit recovery complete"
+            );
         }
 
         state.set_ready(true);

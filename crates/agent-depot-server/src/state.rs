@@ -123,7 +123,12 @@ impl AppState {
             .with_bundle_uri_base_url(config.sync.bundle_uri_base_url.clone());
         let lfs = LfsStore::new(object_store.clone(), config.lfs.max_object_bytes);
         let artefacts = ArtefactManager::new(object_store.clone(), config.artefacts.clone());
-        let turn_commits = TurnCommitStore::new(config.storage.data_dir.join("turn-commits"));
+        let turn_commits = TurnCommitStore::new(config.storage.data_dir.join("turn-commits"))
+            .with_object_store(
+                object_store.clone(),
+                config.turn_commits.object_prefix.clone(),
+            )
+            .with_max_epoch_jump(config.turn_commits.max_epoch_jump);
         let build_cache = SharedBuildCache::new(
             &config.storage.cache_dir,
             config.cache.sharing.clone(),

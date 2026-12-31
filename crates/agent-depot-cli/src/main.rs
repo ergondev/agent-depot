@@ -40,6 +40,10 @@ struct TargetArgs {
     /// Print output as JSON.
     #[arg(long)]
     json: bool,
+
+    /// Optional bearer token for authenticated HTTP endpoints.
+    #[arg(long, env = "AGENT_DEPOT_BEARER_TOKEN")]
+    bearer_token: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1457,6 +1461,13 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
         }
         Commands::TurnCommit { action } => {
             let http = reqwest::Client::new();
+            let with_auth = |req: reqwest::RequestBuilder, target: &TargetArgs| {
+                if let Some(ref token) = target.bearer_token {
+                    req.bearer_auth(token)
+                } else {
+                    req
+                }
+            };
             match action {
                 TurnCommitCommands::PutBlob {
                     target,
@@ -1470,9 +1481,11 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                         ))
                     })?;
                     let base = target.endpoint.trim_end_matches('/');
-                    let mut req = http
-                        .put(format!("{base}/v1/turn-commits/blobs"))
-                        .body(bytes);
+                    let mut req = with_auth(
+                        http.put(format!("{base}/v1/turn-commits/blobs"))
+                            .body(bytes),
+                        &target,
+                    );
                     if let Some(d) = digest {
                         req = req.header("x-content-digest", d);
                     }
@@ -1498,11 +1511,13 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                     out,
                 } => {
                     let base = target.endpoint.trim_end_matches('/');
-                    let resp = http
-                        .get(format!("{base}/v1/turn-commits/blobs/{digest}"))
-                        .send()
-                        .await
-                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let resp = with_auth(
+                        http.get(format!("{base}/v1/turn-commits/blobs/{digest}")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
                     let status = resp.status();
                     if !status.is_success() {
                         let body = resp.text().await.unwrap_or_default();
@@ -1548,12 +1563,14 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                         ))
                     })?;
                     let base = target.endpoint.trim_end_matches('/');
-                    let resp = http
-                        .post(format!("{base}/v1/turn-commits/{scope_id}"))
-                        .json(&payload)
-                        .send()
-                        .await
-                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let resp = with_auth(
+                        http.post(format!("{base}/v1/turn-commits/scopes/{scope_id}"))
+                            .json(&payload),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
                     let status = resp.status();
                     let body: serde_json::Value = resp
                         .json()
@@ -1568,11 +1585,13 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                 }
                 TurnCommitCommands::Head { target, scope_id } => {
                     let base = target.endpoint.trim_end_matches('/');
-                    let resp = http
-                        .get(format!("{base}/v1/turn-commits/{scope_id}/head"))
-                        .send()
-                        .await
-                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let resp = with_auth(
+                        http.get(format!("{base}/v1/turn-commits/scopes/{scope_id}/head")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
                     let status = resp.status();
                     let body: serde_json::Value = resp
                         .json()
@@ -1591,13 +1610,15 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                     commit_digest,
                 } => {
                     let base = target.endpoint.trim_end_matches('/');
-                    let resp = http
-                        .get(format!(
-                            "{base}/v1/turn-commits/{scope_id}/commits/{commit_digest}"
-                        ))
-                        .send()
-                        .await
-                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let resp = with_auth(
+                        http.get(format!(
+                            "{base}/v1/turn-commits/scopes/{scope_id}/commits/{commit_digest}"
+                        )),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
                     let status = resp.status();
                     let body: serde_json::Value = resp
                         .json()
@@ -1612,11 +1633,13 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                 }
                 TurnCommitCommands::Recover { target } => {
                     let base = target.endpoint.trim_end_matches('/');
-                    let resp = http
-                        .post(format!("{base}/v1/turn-commits/recover"))
-                        .send()
-                        .await
-                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let resp = with_auth(
+                        http.post(format!("{base}/v1/turn-commits/recover")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
                     let status = resp.status();
                     let body: serde_json::Value = resp
                         .json()
@@ -1631,11 +1654,13 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                 }
                 TurnCommitCommands::Quarantine { target } => {
                     let base = target.endpoint.trim_end_matches('/');
-                    let resp = http
-                        .get(format!("{base}/v1/turn-commits/quarantine"))
-                        .send()
-                        .await
-                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let resp = with_auth(
+                        http.get(format!("{base}/v1/turn-commits/quarantine")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
                     let status = resp.status();
                     let body: serde_json::Value = resp
                         .json()
