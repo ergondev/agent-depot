@@ -62,6 +62,10 @@ pub enum DepotError {
     #[error("object store error: {0}")]
     ObjectStore(String),
 
+    /// Conditional object-store precondition failed (HTTP 412 / 409 CAS mismatch).
+    #[error("precondition failed: {0}")]
+    PreconditionFailed(String),
+
     /// Archive backup or restore error.
     #[error("backup error: {0}")]
     Backup(String),

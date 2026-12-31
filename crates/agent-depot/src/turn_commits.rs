@@ -639,12 +639,35 @@ impl TurnCommitStore {
         // creating any staging directory so invalid requests leave zero quarantine entries.
         let validated_blobs = prevalidate_blob_inputs(&request.blobs)?;
 
+        // Run the entire locked commit critical section on a detached task that owns the
+        // in-process scope lock, cross-process scope flock, and staging flock until the commit
+        // finishes or cleanly quarantines. If the caller (for example an HTTP request handler on
+        // client disconnect) drops this future mid-flight, the detached task runs to completion
+        // holding its locks so no concurrent epoch can race or regress the head.
+        let store = self.clone();
+        let scope_owned = scope_id.to_string();
+        let handle = tokio::spawn(async move {
+            store
+                .commit_turn_detached(&scope_owned, request, validated_blobs)
+                .await
+        });
+        handle
+            .await
+            .map_err(|e| DepotError::Internal(format!("detached commit task failed: {e}")))?
+    }
+
+    async fn commit_turn_detached(
+        &self,
+        scope_id: &str,
+        request: CommitTurnRequest,
+        validated_blobs: Vec<ValidatedBlobInput>,
+    ) -> Result<CommitTurnResult> {
         let root_dir = self.root_dir.clone();
         self.run_blocking(move || ensure_layout_at(&root_dir))
             .await?;
 
         let mem_lock = self.scope_lock(scope_id).await;
-        let _mem_guard = mem_lock.lock().await;
+        let _mem_guard = mem_lock.lock_owned().await;
 
         // Cross-process advisory flock held from head read/hydration through head swap + fsync.
         let scope_lock_path = self.scope_lock_path(scope_id);
@@ -652,7 +675,8 @@ impl TurnCommitStore {
             .run_blocking(move || FileLockGuard::lock_exclusive(&scope_lock_path))
             .await?;
 
-        let current_head = self.read_head_or_hydrate(scope_id).await?;
+        let (current_head, observed_remote_etag) =
+            self.read_head_and_etag_under_lock(scope_id).await?;
         let base_epoch = current_head.as_ref().map_or(0, |h| h.epoch);
         if let Some(ref head) = current_head
             && request.epoch <= head.epoch
@@ -702,6 +726,7 @@ impl TurnCommitStore {
                 &request,
                 validated_blobs,
                 current_head.as_ref(),
+                observed_remote_etag.as_deref(),
                 &stage_dir,
             )
             .await;
@@ -745,6 +770,7 @@ impl TurnCommitStore {
         request: &CommitTurnRequest,
         validated_blobs: Vec<ValidatedBlobInput>,
         current_head: Option<&TurnHead>,
+        observed_remote_etag: Option<&str>,
         stage_dir: &Path,
     ) -> Result<CommitTurnResult> {
         let state_path = stage_dir.join("state.json");
@@ -806,6 +832,21 @@ impl TurnCommitStore {
                             "size mismatch for blob '{path}': expected {expected_len}, got {}",
                             bytes.len()
                         )));
+                    }
+                    // Confirm the referenced blob is durable in ObjectStore before sealing the
+                    // manifest. If an earlier upload wrote locally while ObjectStore was down,
+                    // mirror the verified local bytes now and fail closed if mirroring fails.
+                    if let Some(store) = &self.object_store {
+                        let key = self.blob_object_key(&digest);
+                        if store.head_object(&key).await?.is_none() {
+                            put_object_with_retry(
+                                store.as_ref(),
+                                &key,
+                                bytes.clone(),
+                                "application/octet-stream",
+                            )
+                            .await?;
+                        }
                     }
                     deduplicated_blobs += 1;
                     TurnBlobRef {
@@ -893,13 +934,52 @@ impl TurnCommitStore {
             .await?;
 
             let head_key = self.head_object_key(scope_id);
-            put_object_with_retry(
+            match put_object_if_match_with_retry(
                 store.as_ref(),
                 &head_key,
                 head_bytes.clone(),
                 "application/json",
+                observed_remote_etag,
+                &head,
             )
-            .await?;
+            .await
+            {
+                Ok(()) => {}
+                Err(DepotError::PreconditionFailed(msg)) => {
+                    // Another node won the CAS race on ObjectStore. Refresh local head if remote
+                    // is newer (we still hold the scope lock) and return a structured 409 conflict.
+                    if let Ok(Some(remote_obj)) = store.get_object(&head_key).await
+                        && let Ok(remote_head) =
+                            serde_json::from_slice::<TurnHead>(&remote_obj.body)
+                        && remote_head.scope_id == scope_id
+                    {
+                        let root_dir = self.root_dir.clone();
+                        let scope_owned = scope_id.to_string();
+                        let remote_head_clone = remote_head.clone();
+                        let remote_bytes = remote_obj.body;
+                        let _ = self
+                            .run_blocking(move || {
+                                write_head_if_newer_under_lock_sync(
+                                    &root_dir,
+                                    &scope_owned,
+                                    remote_head_clone,
+                                    &remote_bytes,
+                                )
+                            })
+                            .await;
+                        return Err(DepotError::EpochConflict {
+                            scope_id: scope_id.to_string(),
+                            attempted_epoch: request.epoch,
+                            current_epoch: remote_head.epoch,
+                            current_commit_digest: remote_head.commit_digest.as_str().to_string(),
+                        });
+                    }
+                    return Err(DepotError::Conflict(format!(
+                        "concurrent head update detected for scope '{scope_id}': {msg}"
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         // Atomic pointer swap: readers see either the previous complete commit or the new one.
@@ -1041,7 +1121,7 @@ impl TurnCommitStore {
         self.run_blocking(move || ensure_layout_at(&root_dir))
             .await?;
 
-        // Hydrate any heads present in the object store that are missing locally (cold-start failover).
+        // Hydrate any heads present in the object store that are missing or newer than local.
         if let Some(store) = &self.object_store {
             let prefix = self.heads_object_prefix();
             let objects = store.list_objects(&prefix).await?;
@@ -1050,11 +1130,7 @@ impl TurnCommitStore {
                     && let Some(scope_id) = file_name.strip_suffix(".json")
                     && validate_scope_id(scope_id).is_ok()
                 {
-                    let head_path = self.head_path(scope_id);
-                    let missing = self.run_blocking(move || Ok(!head_path.is_file())).await?;
-                    if missing {
-                        let _ = self.read_head_or_hydrate(scope_id).await?;
-                    }
+                    let _ = self.read_head_or_hydrate(scope_id).await?;
                 }
             }
         }
@@ -1289,79 +1365,175 @@ impl TurnCommitStore {
         self.run_blocking(move || store.list_quarantine()).await
     }
 
+    /// Read local and (when configured) remote head + ETag while the caller ALREADY holds
+    /// the in-process scope mutex and cross-process scope flock.
+    async fn read_head_and_etag_under_lock(
+        &self,
+        scope_id: &str,
+    ) -> Result<(Option<TurnHead>, Option<String>)> {
+        let path = self.head_path(scope_id);
+        let scope_owned = scope_id.to_string();
+        let local = self
+            .run_blocking(move || read_head_file_sync(&path, &scope_owned))
+            .await?;
+
+        let Some(store) = &self.object_store else {
+            return Ok((local, None));
+        };
+
+        let key = self.head_object_key(scope_id);
+        let Some((remote_bytes, remote_etag)) = store.get_with_etag(&key).await? else {
+            return Ok((local, None));
+        };
+        let remote_head: TurnHead = serde_json::from_slice(&remote_bytes).map_err(|e| {
+            DepotError::Integrity(format!(
+                "corrupt mirrored head pointer for scope '{scope_id}': {e}"
+            ))
+        })?;
+        if remote_head.scope_id != scope_id {
+            return Err(DepotError::Integrity(format!(
+                "mirrored head pointer scope mismatch: expected '{scope_id}', got '{}'",
+                remote_head.scope_id
+            )));
+        }
+
+        let effective_head = if local.as_ref().is_none_or(|l| remote_head.epoch > l.epoch) {
+            let root_dir = self.root_dir.clone();
+            let scope_for_write = scope_id.to_string();
+            let written = self
+                .run_blocking(move || {
+                    write_head_if_newer_under_lock_sync(
+                        &root_dir,
+                        &scope_for_write,
+                        remote_head,
+                        &remote_bytes,
+                    )
+                })
+                .await?;
+            Some(written)
+        } else {
+            local
+        };
+
+        Ok((effective_head, Some(remote_etag)))
+    }
+
     async fn read_head_or_hydrate(&self, scope_id: &str) -> Result<Option<TurnHead>> {
         let path = self.head_path(scope_id);
         let scope_owned = scope_id.to_string();
         let local = self
             .run_blocking(move || read_head_file_sync(&path, &scope_owned))
             .await?;
-        if local.is_some() {
-            return Ok(local);
-        }
 
         let Some(store) = &self.object_store else {
-            return Ok(None);
+            return Ok(local);
         };
         let key = self.head_object_key(scope_id);
         let Some(obj) = store.get_object(&key).await? else {
-            return Ok(None);
+            return Ok(local);
         };
-        let head: TurnHead = serde_json::from_slice(&obj.body).map_err(|e| {
+        let remote_head: TurnHead = serde_json::from_slice(&obj.body).map_err(|e| {
             DepotError::Integrity(format!(
                 "corrupt mirrored head pointer for scope '{scope_id}': {e}"
             ))
         })?;
-        if head.scope_id != scope_id {
+        if remote_head.scope_id != scope_id {
             return Err(DepotError::Integrity(format!(
                 "mirrored head pointer scope mismatch: expected '{scope_id}', got '{}'",
-                head.scope_id
+                remote_head.scope_id
             )));
         }
 
-        // Hydrate local head atomically so subsequent reads/commits see it on disk.
-        let root_dir = self.root_dir.clone();
-        let heads_dir = self.heads_dir();
-        let staging_dir = self.staging_dir();
-        let final_head = self.head_path(scope_id);
-        let scope_for_hydrate = scope_id.to_string();
-        let head_bytes = obj.body;
-        self.run_blocking(move || {
-            ensure_layout_at(&root_dir)?;
-            if final_head.is_file() {
-                return Ok(());
-            }
-            let tmp_name = format!(
-                ".hydrate-head-{scope_for_hydrate}-{}-{}",
-                std::process::id(),
-                next_nonce()
-            );
-            let lock_path = root_dir
-                .join("locks")
-                .join(format!("staging-{tmp_name}.lock"));
-            let _lock = FileLockGuard::lock_exclusive(&lock_path)?;
-            let tmp_path = staging_dir.join(&tmp_name);
-            let res = (|| -> Result<()> {
-                write_file_durable(&tmp_path, &head_bytes)?;
-                fs::rename(&tmp_path, &final_head)?;
-                sync_dir(&heads_dir)?;
-                sync_dir(&staging_dir)?;
-                Ok(())
-            })();
-            if res.is_err() {
-                let _ = fs::remove_file(&tmp_path);
-            }
-            let _ = fs::remove_file(&lock_path);
-            res
-        })
-        .await?;
+        if local.as_ref().is_some_and(|l| l.epoch >= remote_head.epoch) {
+            return Ok(local);
+        }
 
-        Ok(Some(head))
+        // Hydrate local head under the per-scope lock on a detached task so a stalled or
+        // cancelled reader can never overwrite a newer locally committed head.
+        let hydrated = self
+            .hydrate_head_locked(scope_id, remote_head, obj.body)
+            .await?;
+        Ok(Some(hydrated))
+    }
+
+    async fn hydrate_head_locked(
+        &self,
+        scope_id: &str,
+        candidate_head: TurnHead,
+        candidate_bytes: Vec<u8>,
+    ) -> Result<TurnHead> {
+        let store = self.clone();
+        let scope_owned = scope_id.to_string();
+        let handle = tokio::spawn(async move {
+            let root_dir = store.root_dir.clone();
+            let scope_lock_path = store.scope_lock_path(&scope_owned);
+            let mem_lock = store.scope_lock(&scope_owned).await;
+            let _mem_guard = mem_lock.lock_owned().await;
+
+            store
+                .run_blocking(move || {
+                    ensure_layout_at(&root_dir)?;
+                    let _scope_flock = FileLockGuard::lock_exclusive(&scope_lock_path)?;
+                    write_head_if_newer_under_lock_sync(
+                        &root_dir,
+                        &scope_owned,
+                        candidate_head,
+                        &candidate_bytes,
+                    )
+                })
+                .await
+        });
+        handle
+            .await
+            .map_err(|e| DepotError::Internal(format!("head hydration task failed: {e}")))?
     }
 
     #[allow(dead_code)]
     fn ensure_layout(&self) -> Result<()> {
         self.ensure_layout_sync()
     }
+}
+
+fn write_head_if_newer_under_lock_sync(
+    root_dir: &Path,
+    scope_id: &str,
+    candidate_head: TurnHead,
+    candidate_bytes: &[u8],
+) -> Result<TurnHead> {
+    ensure_layout_at(root_dir)?;
+    let heads_dir = root_dir.join("heads");
+    let staging_dir = root_dir.join("staging");
+    let final_head = heads_dir.join(format!("{scope_id}.json"));
+
+    if let Some(existing) = read_head_file_sync(&final_head, scope_id)?
+        && existing.epoch >= candidate_head.epoch
+    {
+        return Ok(existing);
+    }
+
+    let tmp_name = format!(
+        ".hydrate-head-{scope_id}-{}-{}",
+        std::process::id(),
+        next_nonce()
+    );
+    let lock_path = root_dir
+        .join("locks")
+        .join(format!("staging-{tmp_name}.lock"));
+    let _lock = FileLockGuard::lock_exclusive(&lock_path)?;
+    let tmp_path = staging_dir.join(&tmp_name);
+    let res = (|| -> Result<()> {
+        write_file_durable(&tmp_path, candidate_bytes)?;
+        fs::rename(&tmp_path, &final_head)?;
+        sync_dir(&heads_dir)?;
+        sync_dir(&staging_dir)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    let _ = fs::remove_file(&lock_path);
+    res?;
+    Ok(candidate_head)
 }
 
 fn read_head_file_sync(path: &Path, scope_id: &str) -> Result<Option<TurnHead>> {
@@ -1480,6 +1652,51 @@ async fn put_object_with_retry(
                     attempt,
                     error = %err,
                     "object store upload failed; retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn put_object_if_match_with_retry(
+    store: &dyn ObjectStore,
+    key: &str,
+    body: Vec<u8>,
+    content_type: &str,
+    expected_etag: Option<&str>,
+    expected_head: &TurnHead,
+) -> Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match store
+            .put_object_if_match(key, body.clone(), content_type, expected_etag)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(DepotError::PreconditionFailed(msg)) => {
+                // On a retry after a transient transport error, our earlier attempt may have
+                // succeeded on the server before the response arrived. Check idempotently.
+                if attempt > 1
+                    && let Ok(Some(obj)) = store.get_object(key).await
+                    && let Ok(remote) = serde_json::from_slice::<TurnHead>(&obj.body)
+                    && remote.scope_id == expected_head.scope_id
+                    && remote.epoch == expected_head.epoch
+                    && remote.commit_digest == expected_head.commit_digest
+                {
+                    return Ok(());
+                }
+                return Err(DepotError::PreconditionFailed(msg));
+            }
+            Err(err) if attempt < OBJECT_STORE_MAX_RETRIES => {
+                let backoff_ms = 25u64 * (1u64 << (attempt - 1));
+                tracing::warn!(
+                    key = %key,
+                    attempt,
+                    error = %err,
+                    "conditional object store head upload failed; retrying"
                 );
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
