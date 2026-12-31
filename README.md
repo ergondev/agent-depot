@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-depot icon" width="96" height="96" />
+</p>
+
 # agent-depot
 
 Rust event-driven mirror, pull-through cache, archive backup, Git LFS, worktree, and canonical icon hub for Git repositories, packages, and OCI images.
