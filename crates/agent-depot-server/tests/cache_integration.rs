@@ -146,6 +146,7 @@ async fn cargo_sparse_cache_end_to_end_revalidation_stale_fallback_and_metrics()
     let mut config = Config::default();
     config.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     config.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    config.storage.data_dir = dir.path().join("data");
     config.storage.mirrors_dir = dir.path().join("mirrors");
     config.storage.worktrees_dir = dir.path().join("worktrees");
     config.storage.icons_dir = dir.path().join("icons");
@@ -618,6 +619,7 @@ async fn npm_and_oci_cache_parity_auth_digest_stale_and_eviction() {
     let mut config = Config::default();
     config.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     config.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    config.storage.data_dir = dir.path().join("data");
     config.storage.mirrors_dir = dir.path().join("mirrors");
     config.storage.worktrees_dir = dir.path().join("worktrees");
     config.storage.icons_dir = dir.path().join("icons");

@@ -9,6 +9,12 @@ fn ephemeral_config(node_id: &str) -> Config {
     cfg.node.id = node_id.to_string();
     cfg.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let base = std::env::temp_dir().join(format!(
+        "agent-depot-server-int-{node_id}-{}",
+        std::process::id()
+    ));
+    cfg.storage.data_dir = base.join("data");
+    cfg.storage.mirrors_dir = base.join("mirrors");
     cfg
 }
 

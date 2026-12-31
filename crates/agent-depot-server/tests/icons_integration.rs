@@ -28,6 +28,7 @@ fn node_config(node_id: &str, base_dir: &Path, mode: SyncMode) -> Config {
     cfg.node.id = node_id.to_string();
     cfg.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.storage.data_dir = base_dir.join("data");
     cfg.storage.icons_dir = base_dir.join("icons");
     cfg.storage.icons_projection_dir = Some(base_dir.join("projection"));
     cfg.sync.mode = mode;

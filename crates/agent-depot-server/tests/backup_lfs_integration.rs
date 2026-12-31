@@ -303,6 +303,7 @@ async fn mock_s3_backup_and_git_lfs_end_to_end() {
     let mut config = Config::default();
     config.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     config.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    config.storage.data_dir = work_root.join("data");
     config.storage.mirrors_dir = work_root.join("mirrors");
     config.storage.worktrees_dir = work_root.join("worktrees");
     config.storage.icons_dir = work_root.join("icons");

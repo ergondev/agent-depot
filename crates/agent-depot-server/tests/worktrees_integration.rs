@@ -75,6 +75,10 @@ async fn start_test_server(
     let mut config = Config::default();
     config.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     config.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    config.storage.data_dir = mirrors_dir
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("data");
     config.storage.mirrors_dir = mirrors_dir;
     config.storage.worktrees_dir = worktrees_dir;
 

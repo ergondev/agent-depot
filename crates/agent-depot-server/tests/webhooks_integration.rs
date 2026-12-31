@@ -35,6 +35,10 @@ fn ephemeral_config() -> Config {
     cfg.node.id = "webhook-test-node".to_string();
     cfg.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let base =
+        std::env::temp_dir().join(format!("agent-depot-webhooks-int-{}", std::process::id()));
+    cfg.storage.data_dir = base.join("data");
+    cfg.storage.mirrors_dir = base.join("mirrors");
     cfg.sync.reconcile_interval_seconds = 3600;
     cfg.sync.reconcile_jitter_seconds = 30;
     cfg
