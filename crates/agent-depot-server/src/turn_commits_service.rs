@@ -5,9 +5,10 @@ use agent_depot::{
     authenticate_mcp_request,
 };
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -56,25 +57,30 @@ struct EpochConflictBody {
     current_commit_digest: String,
 }
 
-/// Build the HTTP sub-router for turn-end commit handoff endpoints with an explicit
-/// request body size limit (`max_body_bytes`).
+/// Build the HTTP sub-router for turn-end commit handoff endpoints with pre-body
+/// authentication middleware and an explicit request body size limit (`max_body_bytes`).
+///
+/// Authentication runs in outer Axum middleware BEFORE `DefaultBodyLimit` and body extractors
+/// (`Bytes`, `Json`) so unauthenticated requests are rejected immediately with `401 Unauthorized`
+/// without buffering or parsing request bodies.
 ///
 /// Scope-specific routes are mounted under `/v1/turn-commits/scopes/{scope_id}...` so a scope
 /// named `recover` or `quarantine` can never collide with administrative endpoints.
-pub fn routes(max_body_bytes: usize) -> Router<AppState> {
-    let body_limited_routes = Router::new()
+pub fn routes(state: AppState, max_body_bytes: usize) -> Router<AppState> {
+    let write_routes = Router::new()
         .route("/v1/turn-commits/blobs", put(put_blob_http))
         .route("/v1/turn-commits/scopes/{scope_id}", post(commit_turn_http))
-        .layer(DefaultBodyLimit::max(max_body_bytes));
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_write_auth,
+        ));
 
-    Router::new()
-        .merge(body_limited_routes)
+    let read_routes = Router::new()
         .route(
             "/v1/turn-commits/blobs/{digest}",
             get(get_blob_http).head(head_blob_http),
         )
-        .route("/v1/turn-commits/recover", post(recover_torn_commits_http))
-        .route("/v1/turn-commits/quarantine", get(list_quarantine_http))
         .route(
             "/v1/turn-commits/scopes/{scope_id}/head",
             get(get_head_http),
@@ -83,6 +89,53 @@ pub fn routes(max_body_bytes: usize) -> Router<AppState> {
             "/v1/turn-commits/scopes/{scope_id}/commits/{commit_digest}",
             get(get_commit_http),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_read_auth,
+        ));
+
+    let admin_routes = Router::new()
+        .route("/v1/turn-commits/recover", post(recover_torn_commits_http))
+        .route("/v1/turn-commits/quarantine", get(list_quarantine_http))
+        .layer(middleware::from_fn_with_state(state, require_admin_auth));
+
+    Router::new()
+        .merge(write_routes)
+        .merge(read_routes)
+        .merge(admin_routes)
+}
+
+async fn require_read_auth(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(resp) = authorize_turn_commit(&state, request.headers(), TurnCommitAccess::Read) {
+        return resp;
+    }
+    next.run(request).await
+}
+
+async fn require_write_auth(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(resp) = authorize_turn_commit(&state, request.headers(), TurnCommitAccess::Write) {
+        return resp;
+    }
+    next.run(request).await
+}
+
+async fn require_admin_auth(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(resp) = authorize_turn_commit(&state, request.headers(), TurnCommitAccess::Admin) {
+        return resp;
+    }
+    next.run(request).await
 }
 
 /// Authorize a turn-commit HTTP request against the server's bearer token policies.
@@ -143,10 +196,6 @@ fn authorize_turn_commit(
 }
 
 async fn put_blob_http(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Write) {
-        return resp;
-    }
-
     let expected_digest = match headers.get(&X_CONTENT_DIGEST) {
         Some(raw) => match raw.to_str() {
             Ok(s) => match ContentDigest::parse(s) {
@@ -192,15 +241,7 @@ async fn put_blob_http(State(state): State<AppState>, headers: HeaderMap, body: 
     }
 }
 
-async fn get_blob_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(digest_raw): Path<String>,
-) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Read) {
-        return resp;
-    }
-
+async fn get_blob_http(State(state): State<AppState>, Path(digest_raw): Path<String>) -> Response {
     let digest = match ContentDigest::parse(&digest_raw) {
         Ok(d) => d,
         Err(err) => return depot_error_to_http(err),
@@ -237,15 +278,7 @@ async fn get_blob_http(
     }
 }
 
-async fn head_blob_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(digest_raw): Path<String>,
-) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Read) {
-        return resp;
-    }
-
+async fn head_blob_http(State(state): State<AppState>, Path(digest_raw): Path<String>) -> Response {
     let digest = match ContentDigest::parse(&digest_raw) {
         Ok(d) => d,
         Err(err) => return depot_error_to_http(err),
@@ -266,14 +299,9 @@ async fn head_blob_http(
 
 async fn commit_turn_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(scope_id): Path<String>,
     Json(request): Json<CommitTurnRequest>,
 ) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Write) {
-        return resp;
-    }
-
     match state.turn_commits().commit_turn(&scope_id, request).await {
         Ok(result) => {
             let digest_str = result.head.commit_digest.as_str().to_string();
@@ -287,15 +315,7 @@ async fn commit_turn_http(
     }
 }
 
-async fn get_head_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(scope_id): Path<String>,
-) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Read) {
-        return resp;
-    }
-
+async fn get_head_http(State(state): State<AppState>, Path(scope_id): Path<String>) -> Response {
     match state.turn_commits().get_head(&scope_id).await {
         Ok(Some((head, manifest))) => {
             (StatusCode::OK, Json(TurnHeadResponse { head, manifest })).into_response()
@@ -314,13 +334,8 @@ async fn get_head_http(
 
 async fn get_commit_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path((scope_id, digest_raw)): Path<(String, String)>,
 ) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Read) {
-        return resp;
-    }
-
     let digest = match ContentDigest::parse(&digest_raw) {
         Ok(d) => d,
         Err(err) => return depot_error_to_http(err),
@@ -340,22 +355,14 @@ async fn get_commit_http(
     }
 }
 
-async fn recover_torn_commits_http(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Admin) {
-        return resp;
-    }
-
+async fn recover_torn_commits_http(State(state): State<AppState>) -> Response {
     match state.turn_commits().recover_torn_commits().await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(err) => depot_error_to_http(err),
     }
 }
 
-async fn list_quarantine_http(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = authorize_turn_commit(&state, &headers, TurnCommitAccess::Admin) {
-        return resp;
-    }
-
+async fn list_quarantine_http(State(state): State<AppState>) -> Response {
     match state.turn_commits().list_quarantine_async().await {
         Ok(entries) => (StatusCode::OK, Json(QuarantineListResponse { entries })).into_response(),
         Err(err) => depot_error_to_http(err),
@@ -386,6 +393,14 @@ fn depot_error_to_http(err: DepotError) -> Response {
             )
                 .into_response()
         }
+        DepotError::Conflict(_) | DepotError::PreconditionFailed(_) => (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: err.to_string(),
+                code: Some("conflict"),
+            }),
+        )
+            .into_response(),
         DepotError::Unauthorized(_) => (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {

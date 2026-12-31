@@ -42,7 +42,7 @@ struct TargetArgs {
     json: bool,
 
     /// Optional bearer token for authenticated HTTP endpoints.
-    #[arg(long, env = "AGENT_DEPOT_BEARER_TOKEN")]
+    #[arg(long, env = "AGENT_DEPOT_BEARER_TOKEN", hide_env_values = true)]
     bearer_token: Option<String>,
 }
 
@@ -1678,4 +1678,27 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn h6_bearer_token_flag_hides_env_values_in_help() {
+        let cmd = Cli::command();
+        let tc = cmd
+            .find_subcommand("turn-commit")
+            .expect("turn-commit subcommand");
+        let head = tc.find_subcommand("head").expect("head subcommand");
+        let bearer_arg = head
+            .get_arguments()
+            .find(|a| a.get_id() == "bearer_token")
+            .expect("--bearer-token argument");
+        assert!(
+            bearer_arg.is_hide_env_values_set(),
+            "--bearer-token must set hide_env_values = true so --help never prints AGENT_DEPOT_BEARER_TOKEN"
+        );
+    }
 }

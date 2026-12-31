@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .merge(lfs_service::routes())
         .merge(artefacts_service::routes())
         .merge(turn_commits_service::routes(
+            state.clone(),
             state.config().turn_commits.max_body_bytes,
         ))
         .merge(contracts_service::routes())
