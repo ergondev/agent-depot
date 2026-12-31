@@ -191,6 +191,7 @@ async fn http_and_grpc_mirror_endpoints_and_metrics_end_to_end() {
     cfg.node.id = "mirror-test-node".to_string();
     cfg.server.http_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.server.grpc_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.storage.data_dir = root.path().join("data");
     cfg.storage.mirrors_dir = root.path().join("mirrors");
     cfg.storage.worktrees_dir = root.path().join("worktrees");
 

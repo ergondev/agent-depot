@@ -23,6 +23,7 @@ pub mod s3;
 pub mod scratch;
 pub mod scratch_reclaim;
 pub mod traits;
+pub mod turn_commits;
 pub mod worktrees;
 
 pub use artefacts::{
@@ -61,7 +62,7 @@ pub use config::{
     ArtefactConfig, BackupConfig, CacheConfig, CacheSharingConfig, CacheSharingMode,
     CargoCacheConfig, Config, ForgeConfig, ForgeKind, LfsConfig, LogFormat, NodeConfig,
     NpmCacheConfig, ObjectStoreConfig, ObservabilityConfig, OciCacheConfig, ScratchConfig,
-    ServerConfig, StorageConfig, SyncConfig,
+    ServerConfig, StorageConfig, SyncConfig, TurnCommitsConfig,
 };
 pub use domain::{
     ArtefactHydrationMode, CacheEntry, IconAsset, MirrorState, MirrorStatus, NodeStatus, RepoId,
@@ -137,6 +138,13 @@ pub use scratch_reclaim::{
     threshold_bytes, validate_scratch_reclaim_path,
 };
 pub use traits::CacheBackend;
+pub use turn_commits::{
+    CommitTurnRequest, CommitTurnResult, ContentDigest, DEFAULT_MAX_EPOCH_JUMP,
+    DEFAULT_MAX_TURN_COMMIT_BODY_BYTES, HeadIntegrityIssue, MAX_SCOPE_ID_LEN, PutBlobResult,
+    QuarantineEntry, RecoveryReport, SHA256_DIGEST_PREFIX, TURN_COMMIT_SCHEMA_VERSION,
+    TurnBlobInput, TurnBlobRef, TurnCommitKind, TurnCommitManifest, TurnCommitStore, TurnHead,
+    validate_blob_path, validate_scope_id,
+};
 pub use worktrees::{
     CreateWorktreeParams, FinishWorktreeResult, SkippedWorktree, SweepReport, SweptWorktree,
     WorktreeInfo, WorktreeManager,

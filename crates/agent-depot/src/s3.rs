@@ -70,6 +70,36 @@ pub trait ObjectStore: Send + Sync {
         content_type: &str,
     ) -> Result<PutObjectOutput>;
 
+    /// Conditionally store `body` at `key` using compare-and-swap semantics.
+    ///
+    /// - `expected_etag == None` requires the object not to exist (`If-None-Match: *`).
+    /// - `expected_etag == Some(etag)` requires the current object's ETag to match `etag`
+    ///   (`If-Match: "<etag>"`).
+    ///
+    /// Returns [`DepotError::PreconditionFailed`] when the precondition is not satisfied.
+    async fn put_object_if_match(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        expected_etag: Option<&str>,
+    ) -> Result<PutObjectOutput>;
+
+    /// Fetch object contents and its ETag, or `Ok(None)` when missing.
+    async fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
+        match self.get_object(key).await? {
+            None => Ok(None),
+            Some(obj) => {
+                let etag = obj.metadata.etag.ok_or_else(|| {
+                    DepotError::ObjectStore(format!(
+                        "object '{key}' response did not include an ETag"
+                    ))
+                })?;
+                Ok(Some((obj.body, etag)))
+            }
+        }
+    }
+
     /// Fetch object contents and metadata, or `Ok(None)` when missing.
     async fn get_object(&self, key: &str) -> Result<Option<ObjectData>>;
 
@@ -480,10 +510,14 @@ impl S3ObjectStore {
         url: &Url,
         payload_sha256: &str,
         content_type: Option<&str>,
+        conditional_header: Option<(&str, &str)>,
     ) -> Result<HeaderMap> {
         let mut extra = BTreeMap::new();
         if let Some(ct) = content_type {
             extra.insert("content-type".to_string(), ct.to_string());
+        }
+        if let Some((name, value)) = conditional_header {
+            extra.insert(name.to_ascii_lowercase(), value.to_string());
         }
         let sig = sign_s3_request(
             method.as_str(),
@@ -533,17 +567,24 @@ impl S3ObjectStore {
                 })?,
             );
         }
+        if let Some((name, value)) = conditional_header {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                DepotError::ObjectStore(format!("invalid conditional header name '{name}': {e}"))
+            })?;
+            let header_val = HeaderValue::from_str(value).map_err(|e| {
+                DepotError::ObjectStore(format!("invalid conditional header value '{value}': {e}"))
+            })?;
+            headers.insert(header_name, header_val);
+        }
         Ok(headers)
     }
-}
 
-#[async_trait]
-impl ObjectStore for S3ObjectStore {
-    async fn put_object(
+    async fn put_object_inner(
         &self,
         key: &str,
         body: Vec<u8>,
         content_type: &str,
+        conditional_header: Option<(&str, String)>,
     ) -> Result<PutObjectOutput> {
         let normalized = normalize_object_key(key)?;
         let full_key = join_prefix(&self.config.prefix, &normalized);
@@ -551,7 +592,14 @@ impl ObjectStore for S3ObjectStore {
         let payload_hash = sha256_hex(&body);
         let size_bytes = body.len() as u64;
 
-        let headers = self.apply_sigv4(&Method::PUT, &url, &payload_hash, Some(content_type))?;
+        let cond_ref = conditional_header.as_ref().map(|(k, v)| (*k, v.as_str()));
+        let headers = self.apply_sigv4(
+            &Method::PUT,
+            &url,
+            &payload_hash,
+            Some(content_type),
+            cond_ref,
+        )?;
         let resp = self
             .http
             .put(url)
@@ -561,8 +609,17 @@ impl ObjectStore for S3ObjectStore {
             .await?;
 
         if !resp.status().is_success() {
-            let status = resp.status().as_u16();
+            let status_code = resp.status();
+            let status = status_code.as_u16();
             let text = resp.text().await.unwrap_or_default();
+            if conditional_header.is_some()
+                && (status_code == StatusCode::PRECONDITION_FAILED
+                    || status_code == StatusCode::CONFLICT)
+            {
+                return Err(DepotError::PreconditionFailed(format!(
+                    "conditional put failed for '{normalized}' (HTTP {status}): {text}"
+                )));
+            }
             return Err(DepotError::HttpStatus { status, body: text });
         }
 
@@ -579,13 +636,40 @@ impl ObjectStore for S3ObjectStore {
             size_bytes,
         })
     }
+}
+
+#[async_trait]
+impl ObjectStore for S3ObjectStore {
+    async fn put_object(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<PutObjectOutput> {
+        self.put_object_inner(key, body, content_type, None).await
+    }
+
+    async fn put_object_if_match(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        expected_etag: Option<&str>,
+    ) -> Result<PutObjectOutput> {
+        let cond = match expected_etag {
+            None => ("if-none-match", "*".to_string()),
+            Some(etag) => ("if-match", format!("\"{}\"", trim_etag(etag))),
+        };
+        self.put_object_inner(key, body, content_type, Some(cond))
+            .await
+    }
 
     async fn get_object(&self, key: &str) -> Result<Option<ObjectData>> {
         let normalized = normalize_object_key(key)?;
         let full_key = join_prefix(&self.config.prefix, &normalized);
         let url = self.build_object_url(&full_key)?;
         let empty_hash = sha256_hex(&[]);
-        let headers = self.apply_sigv4(&Method::GET, &url, &empty_hash, None)?;
+        let headers = self.apply_sigv4(&Method::GET, &url, &empty_hash, None, None)?;
 
         let resp = self.http.get(url).headers(headers).send().await?;
         if resp.status() == StatusCode::NOT_FOUND {
@@ -626,7 +710,7 @@ impl ObjectStore for S3ObjectStore {
         let full_key = join_prefix(&self.config.prefix, &normalized);
         let url = self.build_object_url(&full_key)?;
         let empty_hash = sha256_hex(&[]);
-        let headers = self.apply_sigv4(&Method::HEAD, &url, &empty_hash, None)?;
+        let headers = self.apply_sigv4(&Method::HEAD, &url, &empty_hash, None, None)?;
 
         let resp = self.http.head(url).headers(headers).send().await?;
         if resp.status() == StatusCode::NOT_FOUND {
@@ -681,7 +765,7 @@ impl ObjectStore for S3ObjectStore {
                 }
             }
 
-            let headers = self.apply_sigv4(&Method::GET, &url, &empty_hash, None)?;
+            let headers = self.apply_sigv4(&Method::GET, &url, &empty_hash, None, None)?;
             let resp = self.http.get(url).headers(headers).send().await?;
             if !resp.status().is_success() {
                 let status = resp.status().as_u16();
@@ -711,7 +795,7 @@ impl ObjectStore for S3ObjectStore {
         let full_key = join_prefix(&self.config.prefix, &normalized);
         let url = self.build_object_url(&full_key)?;
         let empty_hash = sha256_hex(&[]);
-        let headers = self.apply_sigv4(&Method::DELETE, &url, &empty_hash, None)?;
+        let headers = self.apply_sigv4(&Method::DELETE, &url, &empty_hash, None, None)?;
 
         let resp = self.http.delete(url).headers(headers).send().await?;
         if resp.status() == StatusCode::NOT_FOUND || resp.status().is_success() {
@@ -837,6 +921,81 @@ impl LocalFsObjectStore {
     fn meta_path(&self, full_key: &str) -> PathBuf {
         self.root.join(".meta").join(format!("{full_key}.json"))
     }
+
+    fn lock_path(&self, full_key: &str) -> PathBuf {
+        let key_hash = sha256_hex(full_key.as_bytes());
+        self.root.join(".locks").join(format!("{key_hash}.lock"))
+    }
+
+    async fn put_object_local(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        condition: Option<Option<&str>>,
+    ) -> Result<PutObjectOutput> {
+        let normalized = normalize_object_key(key)?;
+        let full_key = join_prefix(&self.config_prefix(), &normalized);
+        let data_path = self.data_path(&full_key);
+        let meta_path = self.meta_path(&full_key);
+        let lock_path = self.lock_path(&full_key);
+        let content_type_owned = content_type.to_string();
+        let expected_cond = condition.map(|opt| opt.map(trim_etag));
+        let normalized_for_task = normalized.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<PutObjectOutput> {
+            let _guard = LocalKeyLock::lock_exclusive(&lock_path)?;
+
+            if let Some(expected_opt) = expected_cond {
+                let exists = data_path.is_file();
+                match expected_opt {
+                    None => {
+                        if exists {
+                            return Err(DepotError::PreconditionFailed(format!(
+                                "conditional put failed for '{normalized_for_task}': object already exists"
+                            )));
+                        }
+                    }
+                    Some(expected_etag) => {
+                        if !exists {
+                            return Err(DepotError::PreconditionFailed(format!(
+                                "conditional put failed for '{normalized_for_task}': object does not exist"
+                            )));
+                        }
+                        let current_bytes = std::fs::read(&data_path)?;
+                        let current_etag = sha256_hex(&current_bytes);
+                        if current_etag != expected_etag {
+                            return Err(DepotError::PreconditionFailed(format!(
+                                "conditional put failed for '{normalized_for_task}': etag mismatch (expected '{expected_etag}', current '{current_etag}')"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            let etag = sha256_hex(&body);
+            let size_bytes = body.len() as u64;
+            let meta = LocalObjectMeta {
+                etag: etag.clone(),
+                content_type: content_type_owned,
+                size_bytes,
+                last_modified: Utc::now(),
+            };
+
+            write_atomic_durable_sync(&data_path, &body)?;
+            let meta_json = serde_json::to_vec(&meta)?;
+            write_atomic_durable_sync(&meta_path, &meta_json)?;
+
+            Ok(PutObjectOutput {
+                key: normalized_for_task,
+                etag,
+                version_id: None,
+                size_bytes,
+            })
+        })
+        .await
+        .map_err(|e| DepotError::Internal(format!("local object store put task failed: {e}")))?
+    }
 }
 
 #[async_trait]
@@ -847,30 +1006,18 @@ impl ObjectStore for LocalFsObjectStore {
         body: Vec<u8>,
         content_type: &str,
     ) -> Result<PutObjectOutput> {
-        let normalized = normalize_object_key(key)?;
-        let full_key = join_prefix(&self.config_prefix(), &normalized);
-        let data_path = self.data_path(&full_key);
-        let meta_path = self.meta_path(&full_key);
+        self.put_object_local(key, body, content_type, None).await
+    }
 
-        let etag = sha256_hex(&body);
-        let size_bytes = body.len() as u64;
-        let meta = LocalObjectMeta {
-            etag: etag.clone(),
-            content_type: content_type.to_string(),
-            size_bytes,
-            last_modified: Utc::now(),
-        };
-
-        write_atomic(&data_path, &body).await?;
-        let meta_json = serde_json::to_vec(&meta)?;
-        write_atomic(&meta_path, &meta_json).await?;
-
-        Ok(PutObjectOutput {
-            key: normalized,
-            etag,
-            version_id: None,
-            size_bytes,
-        })
+    async fn put_object_if_match(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        expected_etag: Option<&str>,
+    ) -> Result<PutObjectOutput> {
+        self.put_object_local(key, body, content_type, Some(expected_etag))
+            .await
     }
 
     async fn get_object(&self, key: &str) -> Result<Option<ObjectData>> {
@@ -886,10 +1033,8 @@ impl ObjectStore for LocalFsObjectStore {
 
         let meta = read_local_meta(&self.meta_path(&full_key)).await;
         let size_bytes = body.len() as u64;
-        let etag = meta
-            .as_ref()
-            .map(|m| m.etag.clone())
-            .unwrap_or_else(|| sha256_hex(&body));
+        // Derive ETag directly from the atomically read payload so (body, etag) is always consistent.
+        let etag = sha256_hex(&body);
         let content_type = meta.as_ref().map(|m| m.content_type.clone());
         let last_modified = meta.map(|m| m.last_modified);
 
@@ -956,14 +1101,23 @@ impl ObjectStore for LocalFsObjectStore {
     async fn delete_object(&self, key: &str) -> Result<()> {
         let normalized = normalize_object_key(key)?;
         let full_key = join_prefix(&self.prefix, &normalized);
-        for path in [self.data_path(&full_key), self.meta_path(&full_key)] {
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(DepotError::Io(err)),
+        let data_path = self.data_path(&full_key);
+        let meta_path = self.meta_path(&full_key);
+        let lock_path = self.lock_path(&full_key);
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _guard = LocalKeyLock::lock_exclusive(&lock_path)?;
+            for path in [data_path, meta_path] {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(DepotError::Io(err)),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
+        .map_err(|e| DepotError::Internal(format!("local object store delete task failed: {e}")))?
     }
 }
 
@@ -973,17 +1127,82 @@ impl LocalFsObjectStore {
     }
 }
 
-async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+struct LocalKeyLock {
+    _file: std::fs::File,
+}
+
+impl LocalKeyLock {
+    fn lock_exclusive(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        let file = {
+            use std::ffi::CString;
+            use std::os::fd::FromRawFd;
+            use std::os::unix::ffi::OsStrExt;
+
+            let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                DepotError::ObjectStore("object lock path contains interior NUL byte".to_string())
+            })?;
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(DepotError::Io(std::io::Error::last_os_error()));
+            }
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(DepotError::Io(err));
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+fn write_atomic_durable_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
     let parent = path
         .parent()
         .ok_or_else(|| DepotError::ObjectStore("object path has no parent".to_string()))?;
-    tokio::fs::create_dir_all(parent).await?;
+    std::fs::create_dir_all(parent)?;
 
     let seq = LOCAL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".tmp-{}-{seq}", std::process::id(),);
+    let tmp_name = format!(".tmp-{}-{seq}", std::process::id());
     let tmp_path = parent.join(tmp_name);
-    tokio::fs::write(&tmp_path, bytes).await?;
-    tokio::fs::rename(&tmp_path, path).await?;
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -1170,5 +1389,116 @@ mod tests {
         assert!(!rendered.contains("SUPER_SECRET_AK"));
         assert!(!rendered.contains("SUPER_SECRET_SK"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn local_fs_object_store_conditional_cas_and_concurrent_race() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-depot-local-cas-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let store = Arc::new(LocalFsObjectStore::new(&root, "depot"));
+
+        // If-None-Match: * succeeds when key does not exist.
+        let created = store
+            .put_object_if_match("heads/s.json", b"v1".to_vec(), "application/json", None)
+            .await
+            .expect("create-only put must succeed");
+
+        // Second If-None-Match: * fails with PreconditionFailed.
+        let dup_err = store
+            .put_object_if_match("heads/s.json", b"v2".to_vec(), "application/json", None)
+            .await
+            .expect_err("create-only put must fail when object exists");
+        assert!(matches!(dup_err, DepotError::PreconditionFailed(_)));
+
+        // get_with_etag returns matching payload and ETag.
+        let (bytes, etag) = store
+            .get_with_etag("heads/s.json")
+            .await
+            .unwrap()
+            .expect("object exists");
+        assert_eq!(bytes, b"v1");
+        assert_eq!(etag, created.etag);
+
+        // Wrong ETag fails with PreconditionFailed.
+        let bad_etag = store
+            .put_object_if_match(
+                "heads/s.json",
+                b"v2".to_vec(),
+                "application/json",
+                Some("0000000000000000"),
+            )
+            .await
+            .expect_err("mismatched ETag must fail");
+        assert!(matches!(bad_etag, DepotError::PreconditionFailed(_)));
+
+        // Missing key with Some(etag) fails with PreconditionFailed.
+        let missing_err = store
+            .put_object_if_match(
+                "heads/missing.json",
+                b"v1".to_vec(),
+                "application/json",
+                Some(&etag),
+            )
+            .await
+            .expect_err("If-Match on missing object must fail");
+        assert!(matches!(missing_err, DepotError::PreconditionFailed(_)));
+
+        // 16 concurrent CAS writers racing on the same ETag: exactly 1 wins.
+        let mut tasks = Vec::new();
+        for i in 0..16u32 {
+            let s = store.clone();
+            let exp = etag.clone();
+            tasks.push(tokio::spawn(async move {
+                s.put_object_if_match(
+                    "heads/s.json",
+                    format!("winner-{i}").into_bytes(),
+                    "application/json",
+                    Some(&exp),
+                )
+                .await
+            }));
+        }
+        let mut winners = 0usize;
+        let mut conflicts = 0usize;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(_) => winners += 1,
+                Err(DepotError::PreconditionFailed(_)) => conflicts += 1,
+                Err(other) => panic!("unexpected error in CAS race: {other}"),
+            }
+        }
+        assert_eq!(winners, 1);
+        assert_eq!(conflicts, 15);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sigv4_signs_conditional_cas_headers() {
+        let url = Url::parse("http://127.0.0.1:9000/my-bucket/turn-commits/heads/s.json").unwrap();
+        let ts = DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let payload_hash = sha256_hex(b"{}");
+        let mut extra = BTreeMap::new();
+        extra.insert("content-type".to_string(), "application/json".to_string());
+        extra.insert("if-match".to_string(), "\"abc123\"".to_string());
+
+        let creds = SigV4Credentials {
+            region: "us-east-1",
+            access_key_id: "AKIAEXAMPLE",
+            secret_access_key: "SECRETEXAMPLE",
+        };
+        let sig = sign_s3_request("PUT", &url, &extra, &payload_hash, creds, ts);
+        assert!(
+            sig.authorization.contains(
+                "SignedHeaders=content-type;host;if-match;x-amz-content-sha256;x-amz-date"
+            ),
+            "If-Match header must be included in SigV4 SignedHeaders: {}",
+            sig.authorization
+        );
     }
 }

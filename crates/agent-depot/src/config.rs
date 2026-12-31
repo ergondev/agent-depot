@@ -22,6 +22,7 @@ use crate::scratch_reclaim::{
     DEFAULT_SCRATCH_RECLAIM_ENABLED, DEFAULT_SCRATCH_RECLAIM_INTERVAL_SECONDS, threshold_bytes,
     validate_scratch_reclaim_path,
 };
+use crate::turn_commits::{DEFAULT_MAX_EPOCH_JUMP, DEFAULT_MAX_TURN_COMMIT_BODY_BYTES};
 
 /// Top-level `agent-depot` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -39,6 +40,7 @@ pub struct Config {
     pub lfs: LfsConfig,
     pub artefacts: ArtefactConfig,
     pub scratch: ScratchConfig,
+    pub turn_commits: TurnCommitsConfig,
     pub mcp: McpConfig,
 }
 
@@ -604,6 +606,29 @@ impl Default for ScratchConfig {
     }
 }
 
+/// Content-addressed turn-end commit handoff and fencing configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnCommitsConfig {
+    /// Maximum allowed single-commit epoch increment above the current head epoch
+    /// (or above 0 for an initial commit). Prevents `u64::MAX` lockout poisoning.
+    pub max_epoch_jump: u64,
+    /// Maximum HTTP request body size in bytes for turn-commit blob uploads and commit payloads.
+    pub max_body_bytes: usize,
+    /// Object store key prefix for mirrored blobs, manifests, and heads.
+    pub object_prefix: String,
+}
+
+impl Default for TurnCommitsConfig {
+    fn default() -> Self {
+        Self {
+            max_epoch_jump: DEFAULT_MAX_EPOCH_JUMP,
+            max_body_bytes: DEFAULT_MAX_TURN_COMMIT_BODY_BYTES,
+            object_prefix: "turn-commits".to_string(),
+        }
+    }
+}
+
 impl Config {
     /// Parse a configuration from a TOML string.
     pub fn from_toml_str(contents: &str) -> Result<Self> {
@@ -1026,6 +1051,29 @@ impl Config {
                     ))
                 })?;
         }
+        if let Some(jump) =
+            get_var("AGENT_DEPOT_TURN_COMMITS_MAX_EPOCH_JUMP").filter(|s| !s.trim().is_empty())
+        {
+            self.turn_commits.max_epoch_jump = jump.trim().parse::<u64>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_TURN_COMMITS_MAX_EPOCH_JUMP '{jump}': {e}"
+                ))
+            })?;
+        }
+        if let Some(limit) =
+            get_var("AGENT_DEPOT_TURN_COMMITS_MAX_BODY_BYTES").filter(|s| !s.trim().is_empty())
+        {
+            self.turn_commits.max_body_bytes = limit.trim().parse::<usize>().map_err(|e| {
+                DepotError::Config(format!(
+                    "invalid AGENT_DEPOT_TURN_COMMITS_MAX_BODY_BYTES '{limit}': {e}"
+                ))
+            })?;
+        }
+        if let Some(prefix) =
+            get_var("AGENT_DEPOT_TURN_COMMITS_OBJECT_PREFIX").filter(|s| !s.trim().is_empty())
+        {
+            self.turn_commits.object_prefix = prefix.trim().trim_matches('/').to_string();
+        }
         Ok(())
     }
 
@@ -1047,6 +1095,16 @@ impl Config {
         if self.artefacts.max_object_bytes == 0 {
             return Err(DepotError::Config(
                 "artefacts.max_object_bytes must be >= 1".to_string(),
+            ));
+        }
+        if self.turn_commits.max_epoch_jump == 0 {
+            return Err(DepotError::Config(
+                "turn_commits.max_epoch_jump must be >= 1".to_string(),
+            ));
+        }
+        if self.turn_commits.max_body_bytes == 0 {
+            return Err(DepotError::Config(
+                "turn_commits.max_body_bytes must be >= 1".to_string(),
             ));
         }
         crate::cache::sharing::validate_trust_domain(&self.cache.sharing.trust_domain)

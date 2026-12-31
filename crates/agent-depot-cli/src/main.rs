@@ -40,6 +40,10 @@ struct TargetArgs {
     /// Print output as JSON.
     #[arg(long)]
     json: bool,
+
+    /// Optional bearer token for authenticated HTTP endpoints.
+    #[arg(long, env = "AGENT_DEPOT_BEARER_TOKEN", hide_env_values = true)]
+    bearer_token: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -157,6 +161,88 @@ enum Commands {
     ExternalMounts {
         #[command(subcommand)]
         action: ExternalMountsCommands,
+    },
+
+    /// Manage content-addressed turn-end commit handoffs and torn-commit quarantine.
+    TurnCommit {
+        #[command(subcommand)]
+        action: TurnCommitCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TurnCommitCommands {
+    /// Store an immutable content-addressed blob from a file.
+    PutBlob {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Path to the blob file to upload.
+        #[arg(long)]
+        file: PathBuf,
+
+        /// Optional expected SHA-256 digest (`sha256:<hex>`).
+        #[arg(long)]
+        digest: Option<String>,
+    },
+
+    /// Retrieve and verify an immutable content-addressed blob by digest.
+    GetBlob {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Content digest (`sha256:<hex>`).
+        digest: String,
+
+        /// Output file path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Atomically commit a turn-end bundle from a JSON request file.
+    Commit {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Logical scope identifier.
+        scope_id: String,
+
+        /// Path to a JSON CommitTurnRequest file.
+        #[arg(long)]
+        file: PathBuf,
+    },
+
+    /// Fetch the current committed head pointer and manifest for a scope.
+    Head {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Logical scope identifier.
+        scope_id: String,
+    },
+
+    /// Fetch a specific sealed commit manifest by digest.
+    Get {
+        #[command(flatten)]
+        target: TargetArgs,
+
+        /// Logical scope identifier.
+        scope_id: String,
+
+        /// Sealed manifest digest (`sha256:<hex>`).
+        commit_digest: String,
+    },
+
+    /// Trigger recovery scan to quarantine incomplete/torn staged commits.
+    Recover {
+        #[command(flatten)]
+        target: TargetArgs,
+    },
+
+    /// List quarantined torn/incomplete staging entries.
+    Quarantine {
+        #[command(flatten)]
+        target: TargetArgs,
     },
 }
 
@@ -1373,7 +1459,246 @@ async fn run(cli: Cli) -> agent_depot::Result<()> {
                 }
             }
         }
+        Commands::TurnCommit { action } => {
+            let http = reqwest::Client::new();
+            let with_auth = |req: reqwest::RequestBuilder, target: &TargetArgs| {
+                if let Some(ref token) = target.bearer_token {
+                    req.bearer_auth(token)
+                } else {
+                    req
+                }
+            };
+            match action {
+                TurnCommitCommands::PutBlob {
+                    target,
+                    file,
+                    digest,
+                } => {
+                    let bytes = tokio::fs::read(&file).await.map_err(|e| {
+                        agent_depot::DepotError::Config(format!(
+                            "failed to read {}: {e}",
+                            file.display()
+                        ))
+                    })?;
+                    let base = target.endpoint.trim_end_matches('/');
+                    let mut req = with_auth(
+                        http.put(format!("{base}/v1/turn-commits/blobs"))
+                            .body(bytes),
+                        &target,
+                    );
+                    if let Some(d) = digest {
+                        req = req.header("x-content-digest", d);
+                    }
+                    let resp = req
+                        .send()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+                TurnCommitCommands::GetBlob {
+                    target,
+                    digest,
+                    out,
+                } => {
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = with_auth(
+                        http.get(format!("{base}/v1/turn-commits/blobs/{digest}")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    tokio::fs::write(&out, &bytes).await.map_err(|e| {
+                        agent_depot::DepotError::Config(format!(
+                            "failed to write {}: {e}",
+                            out.display()
+                        ))
+                    })?;
+                    if target.json {
+                        print_json(&serde_json::json!({
+                            "digest": digest,
+                            "out": out,
+                            "size_bytes": bytes.len(),
+                        }))?;
+                    } else {
+                        println!("wrote {} bytes to {}", bytes.len(), out.display());
+                    }
+                }
+                TurnCommitCommands::Commit {
+                    target,
+                    scope_id,
+                    file,
+                } => {
+                    let raw = tokio::fs::read_to_string(&file).await.map_err(|e| {
+                        agent_depot::DepotError::Config(format!(
+                            "failed to read {}: {e}",
+                            file.display()
+                        ))
+                    })?;
+                    let payload: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                        agent_depot::DepotError::Config(format!(
+                            "invalid JSON in {}: {e}",
+                            file.display()
+                        ))
+                    })?;
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = with_auth(
+                        http.post(format!("{base}/v1/turn-commits/scopes/{scope_id}"))
+                            .json(&payload),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+                TurnCommitCommands::Head { target, scope_id } => {
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = with_auth(
+                        http.get(format!("{base}/v1/turn-commits/scopes/{scope_id}/head")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+                TurnCommitCommands::Get {
+                    target,
+                    scope_id,
+                    commit_digest,
+                } => {
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = with_auth(
+                        http.get(format!(
+                            "{base}/v1/turn-commits/scopes/{scope_id}/commits/{commit_digest}"
+                        )),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+                TurnCommitCommands::Recover { target } => {
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = with_auth(
+                        http.post(format!("{base}/v1/turn-commits/recover")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+                TurnCommitCommands::Quarantine { target } => {
+                    let base = target.endpoint.trim_end_matches('/');
+                    let resp = with_auth(
+                        http.get(format!("{base}/v1/turn-commits/quarantine")),
+                        &target,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    let status = resp.status();
+                    let body: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| agent_depot::DepotError::Internal(e.to_string()))?;
+                    if !status.is_success() {
+                        return Err(agent_depot::DepotError::Config(format!(
+                            "HTTP {status}: {body}"
+                        )));
+                    }
+                    print_json(&body)?;
+                }
+            }
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn h6_bearer_token_flag_hides_env_values_in_help() {
+        let cmd = Cli::command();
+        let tc = cmd
+            .find_subcommand("turn-commit")
+            .expect("turn-commit subcommand");
+        let head = tc.find_subcommand("head").expect("head subcommand");
+        let bearer_arg = head
+            .get_arguments()
+            .find(|a| a.get_id() == "bearer_token")
+            .expect("--bearer-token argument");
+        assert!(
+            bearer_arg.is_hide_env_values_set(),
+            "--bearer-token must set hide_env_values = true so --help never prints AGENT_DEPOT_BEARER_TOKEN"
+        );
+    }
 }
