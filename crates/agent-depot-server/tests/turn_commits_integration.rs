@@ -1087,3 +1087,480 @@ fn invariant_zero_vendor_storage_hardcoding_across_repository() {
         "expected to scan repository source files, only scanned {scanned}"
     );
 }
+
+struct FlakyObjectStore {
+    inner: LocalFsObjectStore,
+    down: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl agent_depot::ObjectStore for FlakyObjectStore {
+    async fn put_object(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> agent_depot::Result<agent_depot::PutObjectOutput> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(DepotError::ObjectStore("503 unavailable".to_string()));
+        }
+        self.inner.put_object(key, body, content_type).await
+    }
+
+    async fn put_object_if_match(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        expected_etag: Option<&str>,
+    ) -> agent_depot::Result<agent_depot::PutObjectOutput> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(DepotError::ObjectStore("503 unavailable".to_string()));
+        }
+        self.inner
+            .put_object_if_match(key, body, content_type, expected_etag)
+            .await
+    }
+
+    async fn get_object(&self, key: &str) -> agent_depot::Result<Option<agent_depot::ObjectData>> {
+        self.inner.get_object(key).await
+    }
+
+    async fn head_object(
+        &self,
+        key: &str,
+    ) -> agent_depot::Result<Option<agent_depot::ObjectMetadata>> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(DepotError::ObjectStore("503 unavailable".to_string()));
+        }
+        self.inner.head_object(key).await
+    }
+
+    async fn list_objects(
+        &self,
+        prefix: &str,
+    ) -> agent_depot::Result<Vec<agent_depot::ObjectSummary>> {
+        self.inner.list_objects(prefix).await
+    }
+
+    async fn delete_object(&self, key: &str) -> agent_depot::Result<()> {
+        self.inner.delete_object(key).await
+    }
+}
+
+struct GatedObjectStore {
+    inner: LocalFsObjectStore,
+    gate_put_head: AtomicBool,
+    gate_get_head: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl GatedObjectStore {
+    fn new(inner: LocalFsObjectStore) -> Self {
+        Self {
+            inner,
+            gate_put_head: AtomicBool::new(false),
+            gate_get_head: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_depot::ObjectStore for GatedObjectStore {
+    async fn put_object(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> agent_depot::Result<agent_depot::PutObjectOutput> {
+        self.inner.put_object(key, body, content_type).await
+    }
+
+    async fn put_object_if_match(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        expected_etag: Option<&str>,
+    ) -> agent_depot::Result<agent_depot::PutObjectOutput> {
+        if key.contains("/heads/") && self.gate_put_head.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner
+            .put_object_if_match(key, body, content_type, expected_etag)
+            .await
+    }
+
+    async fn get_object(&self, key: &str) -> agent_depot::Result<Option<agent_depot::ObjectData>> {
+        let res = self.inner.get_object(key).await;
+        if key.contains("/heads/") && self.gate_get_head.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        res
+    }
+
+    async fn head_object(
+        &self,
+        key: &str,
+    ) -> agent_depot::Result<Option<agent_depot::ObjectMetadata>> {
+        self.inner.head_object(key).await
+    }
+
+    async fn list_objects(
+        &self,
+        prefix: &str,
+    ) -> agent_depot::Result<Vec<agent_depot::ObjectSummary>> {
+        self.inner.list_objects(prefix).await
+    }
+
+    async fn delete_object(&self, key: &str) -> agent_depot::Result<()> {
+        self.inner.delete_object(key).await
+    }
+}
+
+/// Regression test for B1: dropping an in-flight `commit_turn` future (e.g. HTTP client
+/// disconnect) must NOT release scope or staging locks while the commit is still completing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b1_dropped_commit_future_keeps_locks_until_completion_and_cannot_regress_head() {
+    let tmp = TempDir::new("b1-cancel");
+    let gated = Arc::new(GatedObjectStore::new(LocalFsObjectStore::new(
+        tmp.path().join("objects"),
+        "",
+    )));
+    let store =
+        TurnCommitStore::new(tmp.path().join("node")).with_object_store(gated.clone(), "tc");
+
+    for e in 1..=5 {
+        store
+            .commit_turn("s", inline_commit_req(e, format!("e{e}").as_bytes()))
+            .await
+            .expect("seed epoch");
+    }
+
+    // Arm the gate so epoch 6 pauses inside its critical section (right at head publish).
+    gated.gate_put_head.store(true, Ordering::SeqCst);
+    let mut epoch6_fut = Box::pin(store.commit_turn("s", inline_commit_req(6, b"six")));
+
+    // Poll epoch 6 until it reaches the gated head publish, then DROP the future
+    // (simulating an HTTP client disconnect mid-commit).
+    tokio::select! {
+        _ = gated.entered.notified() => {}
+        res = &mut epoch6_fut => panic!("epoch 6 finished before hitting gate: {res:?}"),
+    }
+    drop(epoch6_fut);
+
+    // Start epoch 7 while epoch 6's detached task is still paused holding the scope lock.
+    let store_for_7 = store.clone();
+    let mut epoch7_task = tokio::spawn(async move {
+        store_for_7
+            .commit_turn("s", inline_commit_req(7, b"seven"))
+            .await
+    });
+
+    // Epoch 7 must NOT complete while epoch 6 is still in flight.
+    let raced = tokio::time::timeout(std::time::Duration::from_millis(150), &mut epoch7_task).await;
+    assert!(
+        raced.is_err(),
+        "epoch 7 must wait for dropped epoch 6 detached task to release scope lock"
+    );
+
+    // Release epoch 6; epoch 6 finishes cleanly and then epoch 7 acquires the lock and commits.
+    gated.release.notify_one();
+    let c7 = epoch7_task
+        .await
+        .expect("join epoch 7")
+        .expect("epoch 7 must succeed after epoch 6 completes");
+    assert_eq!(c7.head.epoch, 7);
+
+    // Final head must be epoch 7 (never regressed to 6) and a duplicate epoch 7 must conflict.
+    let (final_head, _) = store
+        .get_head("s")
+        .await
+        .expect("get head")
+        .expect("head exists");
+    assert_eq!(final_head.epoch, 7);
+    assert_eq!(final_head.commit_digest, c7.head.commit_digest);
+
+    let dup7 = store
+        .commit_turn("s", inline_commit_req(7, b"dup-seven"))
+        .await
+        .expect_err("duplicate epoch 7 must fail with EpochConflict");
+    assert!(matches!(
+        dup7,
+        DepotError::EpochConflict {
+            current_epoch: 7,
+            ..
+        }
+    ));
+}
+
+/// Regression test for B2: two warm nodes sharing only `ObjectStore` must fence via conditional
+/// CAS so a stale node cannot overwrite a newer epoch committed by another node.
+#[tokio::test]
+async fn b2_two_node_shared_object_store_cas_fencing_blocks_stale_warm_node() {
+    let tmp = TempDir::new("b2-cas");
+    let obj_store: Arc<dyn agent_depot::ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(tmp.path().join("s3"), ""));
+    let mk_node = |name: &str| {
+        TurnCommitStore::new(tmp.path().join(name)).with_object_store(obj_store.clone(), "tc")
+    };
+
+    let node_a = mk_node("node-a");
+    let node_b = mk_node("node-b");
+
+    for e in 1..=5 {
+        node_a
+            .commit_turn("s", inline_commit_req(e, b"a"))
+            .await
+            .expect("node A commit");
+    }
+
+    node_b.recover_torn_commits().await.expect("node B recover");
+    for e in 6..=10 {
+        node_b
+            .commit_turn("s", inline_commit_req(e, format!("b{e}").as_bytes()))
+            .await
+            .expect("node B commit");
+    }
+
+    // Stale warm Node A attempts epoch 6 -> MUST be rejected with EpochConflict (409).
+    let stale = node_a
+        .commit_turn("s", inline_commit_req(6, b"zombie"))
+        .await
+        .expect_err("stale warm node must be fenced by ObjectStore CAS");
+    assert!(matches!(
+        stale,
+        DepotError::EpochConflict {
+            attempted_epoch: 6,
+            current_epoch: 10,
+            ..
+        }
+    ));
+
+    // Node A's local head is refreshed to epoch 10, and cold Node C sees epoch 10.
+    assert_eq!(node_a.get_head("s").await.unwrap().unwrap().0.epoch, 10);
+    let node_c = mk_node("node-c");
+    assert_eq!(node_c.get_head("s").await.unwrap().unwrap().0.epoch, 10);
+
+    // Cold Node C must also reject epoch 7.
+    let stale_c = node_c
+        .commit_turn("s", inline_commit_req(7, b"c"))
+        .await
+        .expect_err("cold node C must reject epoch 7");
+    assert!(matches!(
+        stale_c,
+        DepotError::EpochConflict {
+            current_epoch: 10,
+            ..
+        }
+    ));
+
+    // Simultaneous CAS race on epoch 11 between Node A and Node B: exactly one wins.
+    let (r_a, r_b) = tokio::join!(
+        node_a.commit_turn("s", inline_commit_req(11, b"race-a")),
+        node_b.commit_turn("s", inline_commit_req(11, b"race-b")),
+    );
+    let successes = [r_a.is_ok(), r_b.is_ok()]
+        .into_iter()
+        .filter(|&ok| ok)
+        .count();
+    let conflicts = [
+        matches!(
+            r_a,
+            Err(DepotError::EpochConflict {
+                current_epoch: 11,
+                ..
+            })
+        ),
+        matches!(
+            r_b,
+            Err(DepotError::EpochConflict {
+                current_epoch: 11,
+                ..
+            })
+        ),
+    ]
+    .into_iter()
+    .filter(|&c| c)
+    .count();
+    assert_eq!(
+        successes, 1,
+        "exactly one node must win the epoch 11 CAS race"
+    );
+    assert_eq!(conflicts, 1, "the losing node must receive EpochConflict");
+    assert_eq!(node_c.get_head("s").await.unwrap().unwrap().0.epoch, 11);
+}
+
+/// Regression test for B3: a stalled reader hydrating an older head from `ObjectStore` must take
+/// the per-scope lock and never overwrite a newer locally committed head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b3_stalled_head_hydration_cannot_overwrite_newer_local_commit() {
+    let tmp = TempDir::new("b3-hydrate-race");
+    let gated = Arc::new(GatedObjectStore::new(LocalFsObjectStore::new(
+        tmp.path().join("s3"),
+        "",
+    )));
+    let node_a =
+        TurnCommitStore::new(tmp.path().join("node-a")).with_object_store(gated.clone(), "tc");
+    for e in 1..=5 {
+        node_a
+            .commit_turn("s", inline_commit_req(e, b"a"))
+            .await
+            .expect("seed epoch");
+    }
+
+    let node_b =
+        TurnCommitStore::new(tmp.path().join("node-b")).with_object_store(gated.clone(), "tc");
+
+    // Arm gate so the reader fetches epoch 5 from ObjectStore and stalls BEFORE hydrating disk.
+    gated.gate_get_head.store(true, Ordering::SeqCst);
+    let reader_store = node_b.clone();
+    let reader_task = tokio::spawn(async move { reader_store.get_head("s").await });
+    gated.entered.notified().await;
+
+    // While the reader is stalled with epoch 5, commit epoch 6 on node B.
+    let c6 = node_b
+        .commit_turn("s", inline_commit_req(6, b"six"))
+        .await
+        .expect("commit epoch 6");
+    assert_eq!(c6.head.epoch, 6);
+
+    // Now release the stalled reader; it must acquire the scope lock, observe epoch 6 >= 5,
+    // and NOT overwrite local head.json.
+    gated.release.notify_one();
+    let reader_res = reader_task
+        .await
+        .expect("join reader")
+        .expect("reader ok")
+        .expect("head present");
+    assert_eq!(reader_res.0.epoch, 6);
+
+    let (final_head, _) = node_b
+        .get_head("s")
+        .await
+        .expect("final get_head")
+        .expect("final head exists");
+    assert_eq!(final_head.epoch, 6);
+    assert_eq!(final_head.commit_digest, c6.head.commit_digest);
+}
+
+/// Regression test for B4: committing a referenced blob whose earlier upload failed to mirror
+/// must either mirror it to `ObjectStore` before sealing or fail closed if `ObjectStore` is down.
+#[tokio::test]
+async fn b4_commit_mirrors_unmirrored_referenced_blob_or_fails_closed() {
+    let tmp = TempDir::new("b4-unmirrored-ref");
+    let flaky = Arc::new(FlakyObjectStore {
+        inner: LocalFsObjectStore::new(tmp.path().join("s3"), ""),
+        down: AtomicBool::new(true),
+    });
+    let node_a =
+        TurnCommitStore::new(tmp.path().join("node-a")).with_object_store(flaky.clone(), "tc");
+
+    let payload = b"referenced-payload-written-while-s3-down";
+    let digest = ContentDigest::compute(payload);
+
+    // put_blob writes locally then fails to mirror while ObjectStore is down.
+    assert!(node_a.put_blob(payload, None).await.is_err());
+
+    let make_ref_req = |epoch: u64| CommitTurnRequest {
+        epoch,
+        writer_id: Some("writer-a".to_string()),
+        blobs: vec![TurnBlobInput {
+            path: "session/ref.bin".to_string(),
+            kind: TurnCommitKind::Session,
+            digest: Some(digest.clone()),
+            size_bytes: None,
+            content_type: None,
+            data_base64: None,
+        }],
+        metadata: BTreeMap::new(),
+    };
+
+    // While ObjectStore is STILL down, commit by digest must fail closed.
+    assert!(node_a.commit_turn("s", make_ref_req(1)).await.is_err());
+    assert!(node_a.get_head("s").await.unwrap().is_none());
+
+    // Once ObjectStore recovers, commit by digest mirrors the local blob so cold nodes verify 100%.
+    flaky.down.store(false, Ordering::SeqCst);
+    let committed = node_a
+        .commit_turn("s", make_ref_req(1))
+        .await
+        .expect("commit must succeed and mirror referenced blob once ObjectStore recovers");
+    assert_eq!(committed.head.epoch, 1);
+
+    let node_c =
+        TurnCommitStore::new(tmp.path().join("node-c")).with_object_store(flaky.clone(), "tc");
+    let report = node_c
+        .recover_torn_commits()
+        .await
+        .expect("cold node recovery");
+    assert_eq!(report.verified_heads, 1);
+    assert!(
+        report.integrity_issues.is_empty(),
+        "cold node must verify 100% of referenced blobs: {:?}",
+        report.integrity_issues
+    );
+    assert_eq!(
+        node_c.get_blob(&digest).await.unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
+}
+
+/// Regression test for H2: unauthenticated turn-commit requests are rejected in Axum middleware
+/// with 401 Unauthorized BEFORE buffering request bodies or parsing JSON.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_unauthenticated_requests_rejected_before_buffering_body_or_parsing_json() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new("h2-preauth-body");
+    let cfg = test_config(tmp.path());
+    let (base_url, shutdown, handle) = start_server(cfg).await;
+    let addr = base_url.strip_prefix("http://").unwrap();
+
+    // 1) Send PUT headers advertising a 60 MiB body with NO Authorization header, without
+    // sending any body bytes. Middleware must reject with 401 immediately without waiting for body.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let declared_len: usize = 60 << 20;
+    stream
+        .write_all(
+            format!(
+                "PUT /v1/turn-commits/blobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {declared_len}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write headers");
+
+    let mut resp_buf = [0u8; 256];
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.read(&mut resp_buf),
+    )
+    .await
+    .expect("server must respond 401 immediately without waiting for 60 MiB body")
+    .expect("read response");
+    let head = String::from_utf8_lossy(&resp_buf[..n]);
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "expected immediate 401 Unauthorized, got: {head:?}"
+    );
+
+    // 2) Anonymous POST with malformed JSON must return 401 Unauthorized (not 400 Bad Request).
+    let client = Client::new();
+    let bad_json_resp = client
+        .post(format!("{base_url}/v1/turn-commits/scopes/s"))
+        .header("content-type", "application/json")
+        .body("{malformed-json")
+        .send()
+        .await
+        .expect("send malformed json");
+    assert_eq!(bad_json_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
