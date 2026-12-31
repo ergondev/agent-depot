@@ -16,6 +16,7 @@ pub mod mirrors_service;
 pub mod reconciler;
 pub mod scratch_reclaim_service;
 pub mod state;
+pub mod turn_commits_service;
 pub mod webhooks;
 pub mod worktrees_service;
 
@@ -228,6 +229,27 @@ impl DepotServer {
             state.scratch_reclaim_lock(),
         );
         let scratch_reclaim_fut = scratch_reclaimer.run(shutdown_rx);
+
+        match state.turn_commits().recover_torn_commits().await {
+            Ok(report) => {
+                if !report.quarantined.is_empty() || !report.integrity_issues.is_empty() {
+                    warn!(
+                        quarantined = report.quarantined.len(),
+                        verified_heads = report.verified_heads,
+                        integrity_issues = report.integrity_issues.len(),
+                        "startup turn-commit recovery quarantined torn staging entries or flagged anomalies"
+                    );
+                } else {
+                    debug!(
+                        verified_heads = report.verified_heads,
+                        "startup turn-commit recovery complete"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "startup turn-commit recovery failed");
+            }
+        }
 
         state.set_ready(true);
         info!(
