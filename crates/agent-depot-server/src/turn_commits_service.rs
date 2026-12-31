@@ -63,11 +63,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-async fn put_blob_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn put_blob_http(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let expected_digest = match headers.get(&X_CONTENT_DIGEST) {
         Some(raw) => match raw.to_str() {
             Ok(s) => match ContentDigest::parse(s) {
@@ -113,10 +109,7 @@ async fn put_blob_http(
     }
 }
 
-async fn get_blob_http(
-    State(state): State<AppState>,
-    Path(digest_raw): Path<String>,
-) -> Response {
+async fn get_blob_http(State(state): State<AppState>, Path(digest_raw): Path<String>) -> Response {
     let digest = match ContentDigest::parse(&digest_raw) {
         Ok(d) => d,
         Err(err) => return depot_error_to_http(err),
@@ -153,10 +146,7 @@ async fn get_blob_http(
     }
 }
 
-async fn head_blob_http(
-    State(state): State<AppState>,
-    Path(digest_raw): Path<String>,
-) -> Response {
+async fn head_blob_http(State(state): State<AppState>, Path(digest_raw): Path<String>) -> Response {
     let digest = match ContentDigest::parse(&digest_raw) {
         Ok(d) => d,
         Err(err) => return depot_error_to_http(err),

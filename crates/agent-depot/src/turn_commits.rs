@@ -70,9 +70,7 @@ impl ContentDigest {
 
     /// Return the 64-character lowercase hex portion without the `sha256:` prefix.
     pub fn hex(&self) -> &str {
-        self.0
-            .strip_prefix(SHA256_DIGEST_PREFIX)
-            .unwrap_or(&self.0)
+        self.0.strip_prefix(SHA256_DIGEST_PREFIX).unwrap_or(&self.0)
     }
 
     /// Return the 2-character fan-out directory prefix.
@@ -521,7 +519,10 @@ impl TurnCommitStore {
                 let _ = quarantine_entry(
                     &stage_dir,
                     &self.quarantine_dir(),
-                    &format!("failed commit for scope '{scope_id}' epoch {}: {err}", request.epoch),
+                    &format!(
+                        "failed commit for scope '{scope_id}' epoch {}: {err}",
+                        request.epoch
+                    ),
                 );
                 let _ = sync_dir(&self.staging_dir());
                 let _ = sync_dir(&self.quarantine_dir());
@@ -696,10 +697,7 @@ impl TurnCommitStore {
     }
 
     /// Return the current committed [`TurnHead`] and verified [`TurnCommitManifest`] for `scope_id`.
-    pub async fn get_head(
-        &self,
-        scope_id: &str,
-    ) -> Result<Option<(TurnHead, TurnCommitManifest)>> {
+    pub async fn get_head(&self, scope_id: &str) -> Result<Option<(TurnHead, TurnCommitManifest)>> {
         validate_scope_id(scope_id)?;
         let Some(head) = self.read_head_file(scope_id)? else {
             return Ok(None);
@@ -871,9 +869,7 @@ impl TurnCommitStore {
         }
         let bytes = fs::read(&path)?;
         let head: TurnHead = serde_json::from_slice(&bytes).map_err(|e| {
-            DepotError::Integrity(format!(
-                "corrupt head pointer for scope '{scope_id}': {e}"
-            ))
+            DepotError::Integrity(format!("corrupt head pointer for scope '{scope_id}': {e}"))
         })?;
         Ok(Some(head))
     }
@@ -981,7 +977,11 @@ fn count_files(path: &Path) -> usize {
     total
 }
 
-fn quarantine_entry(entry_path: &Path, quarantine_root: &Path, reason: &str) -> Result<QuarantineEntry> {
+fn quarantine_entry(
+    entry_path: &Path,
+    quarantine_root: &Path,
+    reason: &str,
+) -> Result<QuarantineEntry> {
     fs::create_dir_all(quarantine_root)?;
     let now = Utc::now();
     let original_name = entry_path
@@ -989,7 +989,11 @@ fn quarantine_entry(entry_path: &Path, quarantine_root: &Path, reason: &str) -> 
         .and_then(|n| n.to_str())
         .unwrap_or("unknown")
         .to_string();
-    let quarantine_id = format!("{original_name}-{}-{}", now.timestamp_millis(), next_nonce());
+    let quarantine_id = format!(
+        "{original_name}-{}-{}",
+        now.timestamp_millis(),
+        next_nonce()
+    );
     let dest_dir = quarantine_root.join(&quarantine_id);
 
     let file_count = count_files(entry_path);
