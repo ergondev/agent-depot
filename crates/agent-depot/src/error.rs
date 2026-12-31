@@ -27,6 +27,25 @@ pub enum DepotError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// Stale fencing epoch rejected during atomic turn-end commit handoff.
+    #[error(
+        "stale epoch {attempted_epoch} for scope '{scope_id}': current head is epoch {current_epoch} ({current_commit_digest})"
+    )]
+    EpochConflict {
+        scope_id: String,
+        attempted_epoch: u64,
+        current_epoch: u64,
+        current_commit_digest: String,
+    },
+
+    /// Content-addressed digest verification or manifest integrity failure.
+    #[error("integrity error: {0}")]
+    Integrity(String),
+
+    /// Turn-end commit or bundle handoff validation error.
+    #[error("turn commit error: {0}")]
+    TurnCommit(String),
+
     /// Forge integration error (webhook verification, parsing, or API call).
     #[error("forge error: {0}")]
     Forge(String),

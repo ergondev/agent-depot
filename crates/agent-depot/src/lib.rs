@@ -23,6 +23,7 @@ pub mod s3;
 pub mod scratch;
 pub mod scratch_reclaim;
 pub mod traits;
+pub mod turn_commits;
 pub mod worktrees;
 
 pub use artefacts::{
@@ -137,6 +138,12 @@ pub use scratch_reclaim::{
     threshold_bytes, validate_scratch_reclaim_path,
 };
 pub use traits::CacheBackend;
+pub use turn_commits::{
+    CommitTurnRequest, CommitTurnResult, ContentDigest, HeadIntegrityIssue, MAX_SCOPE_ID_LEN,
+    PutBlobResult, QuarantineEntry, RecoveryReport, SHA256_DIGEST_PREFIX,
+    TURN_COMMIT_SCHEMA_VERSION, TurnBlobInput, TurnBlobRef, TurnCommitKind, TurnCommitManifest,
+    TurnCommitStore, TurnHead, validate_blob_path, validate_scope_id,
+};
 pub use worktrees::{
     CreateWorktreeParams, FinishWorktreeResult, SkippedWorktree, SweepReport, SweptWorktree,
     WorktreeInfo, WorktreeManager,
